@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto'
 export const help = [
   '  直接输入需求，或 /new 需求               /list 查看工单',
   '  /show 编号 进度和日志                    /tell 编号 追加指令',
+  '  /settle 编号 重新核对并清理未收尾的终端',
   '  /stop 编号 取消任务                      /retry 编号 重试',
   '  /diff 编号 查看变更                      /merge 编号 提交哈希',
   '  /approvals 查看请求                      /approve 请求号 或 /deny 请求号',
@@ -34,7 +35,7 @@ export async function command(h: Host, line: string) {
           status = t.ended ? '收尾中' : '执行中'
         }
         if (db.get('unsettled', t.id)) {
-          status = '子线程待核对'
+          status = '待收尾 /settle'
         }
         return t.id.slice(0, 8) + '  ' + status.padEnd(12) + '  ' + t.title
       }),
@@ -89,6 +90,15 @@ export async function command(h: Host, line: string) {
       if (h.busy.has(t.id)) throw Error('尚未收尾')
       h.engine.retryTicket(t.id)
       return '已登记重试'
+    case '/settle': {
+      if (h.busy.has(t.id)) throw Error('工单还在执行')
+      h.busy.add(t.id)
+      try {
+        return (await h.finishPending(t.id)) ? '已收尾' : '没有待收尾的会话'
+      } finally {
+        h.busy.delete(t.id)
+      }
+    }
     case '/stop':
       h.engine.stopTicket(t.id)
       return '已请求停止，等待会话收尾'
@@ -102,6 +112,7 @@ export async function command(h: Host, line: string) {
     case '/merge': {
       if (
         !w ||
+        db.get('unsettled', t.id) ||
         h.publish ||
         h.busy.has(t.id) ||
         t.ended?.outcome !== 'completed' ||

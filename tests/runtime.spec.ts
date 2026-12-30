@@ -72,3 +72,104 @@ test('publication reconciles an existing PR and refuses a mismatched remote', as
     db.db.close()
   }
 })
+test('terminal cleanup waits for the child even after its turn is idle', async () => {
+  const { h, db, server } = fixture()
+  server.cancelApprovals = vi.fn()
+  const calls: string[] = []
+  let cleaned = false
+  server.call = vi.fn(async (method: string, p: { threadId: string }) => {
+    calls.push(method + ':' + p.threadId)
+    if (method === 'thread/read') return { thread: { status: { type: 'idle' } } }
+    if (method === 'thread/backgroundTerminals/clean') {
+      cleaned = true
+      return {}
+    }
+    if (method === 'thread/backgroundTerminals/list')
+      return { data: p.threadId === 'child' && !cleaned ? [{ itemId: 'busy' }] : [] }
+    throw Error(method)
+  })
+  await h.drain({ thread: 'parent', ref: 'test', children: new Set(['child']), stopping: true })
+  expect(calls.filter((x) => x.endsWith(':child'))).toEqual([
+    'thread/read:child',
+    'thread/backgroundTerminals/list:child',
+    'thread/backgroundTerminals/clean:child',
+    'thread/backgroundTerminals/list:child',
+  ])
+  expect(calls).not.toContain('thread/backgroundTerminals/clean:parent')
+  db.db.close()
+})
+test('a failed child check does not prevent sibling cleanup', async () => {
+  const { h, db, server } = fixture()
+  server.cancelApprovals = vi.fn()
+  const inspected = new Set<string>()
+  server.call = vi.fn(async (method: string, p: { threadId: string }) => {
+    if (p.threadId === 'bad') throw Error('cannot inspect')
+    if (method === 'thread/read') return { thread: { status: { type: 'idle' } } }
+    inspected.add(p.threadId)
+    return { data: [] }
+  })
+  await expect(
+    h.drain({ thread: 'parent', ref: 'test', children: new Set(['bad', 'good']), stopping: true }),
+  ).rejects.toThrow('cannot inspect')
+  expect(inspected).toEqual(new Set(['parent', 'good']))
+  db.db.close()
+})
+test('PR publication retries after lost create response without a second POST', async () => {
+  const { h, db } = fixture()
+  const hub = new Github(
+    h,
+    config.parse({ github: { repository: 'sample/demo', account: 'dev' } }).github!,
+    'fixture',
+  )
+  const git = vi.spyOn(ws, 'git').mockResolvedValue('https://github.com/sample/demo.git')
+  const w = { path: 'dir', id: 'job', branch: 'superagent/job', base: 'base', target: 'main' }
+  const api = vi.spyOn(hub, 'api')
+  let created = false
+  api.mockImplementation(async (path, body) => {
+    if (path === '/pulls' && body) {
+      created = true
+      throw Error('lost response')
+    }
+    return created ? [{ number: 13, state: 'open', base: { ref: 'main' }, html_url: 'pr' }] : []
+  })
+  try {
+    vi.spyOn(h, 'get').mockReturnValue({ title: 'example' } as ReturnType<Host['get']>)
+    await expect(hub.publish(w, 'summary')).rejects.toThrow('lost response')
+    expect(await hub.publish(w, 'summary')).toBe('13')
+    expect(api.mock.calls.filter(([path]) => path === '/pulls')).toHaveLength(1)
+    git.mockResolvedValue('https://github.com/sample/demo.git\nhttps://github.com/extra/demo.git')
+    await expect(hub.publish(w, 'summary')).rejects.toThrow('origin')
+    expect(git.mock.calls.filter(([, action]) => action === 'push')).toHaveLength(2)
+  } finally {
+    git.mockRestore()
+    db.db.close()
+  }
+})
+test('TUI retains unsettled state after failure and supports explicit cleanup on a stopped ticket', async () => {
+  const { h, db } = fixture()
+  h.engine.receive(local('check', 'a'))
+  h.engine.evaluateDue()
+  const [j] = db.list<Job>('queue')
+  h.engine.decide(j.id, {
+    kind: 'accept',
+    title: 'cleanup',
+    scope: 'demo',
+    reason: 'test',
+    evalId: j.ref,
+  })
+  const [t] = db.tickets.list()
+  h.engine.stopTicket(t.id)
+  db.set('unsettled', t.id, { thread: 'parent', ref: t.assignments[0].id, children: ['child'] })
+  const drain = vi.spyOn(h, 'drain').mockRejectedValueOnce(Error('busy')).mockResolvedValueOnce()
+  expect(await command(h, '/list')).toContain('/settle')
+  await expect(command(h, '/settle ' + t.id)).rejects.toThrow('busy')
+  expect(h.busy.size).toBe(0)
+  expect(db.get('unsettled', t.id)).toBeTruthy()
+  expect(await command(h, '/settle ' + t.id)).toBe('已收尾')
+  expect(drain).toHaveBeenCalledWith(
+    expect.objectContaining({ thread: 'parent', stopping: true, children: new Set(['child']) }),
+  )
+  expect(db.get('unsettled', t.id)).toBeUndefined()
+  expect(h.get(t.id).ended?.outcome).toBe('stopped')
+  db.db.close()
+})

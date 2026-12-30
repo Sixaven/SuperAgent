@@ -4,6 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "probe:parallel":"node --experimental-transform-types src/probe-parallel.ts",
+    "probe:stop":"node --experimental-transform-types src/probe-stop.ts",
     "test": "vitest run",
     "check": "tsc --noEmit",
     "start": "node --experimental-transform-types src/main.ts",

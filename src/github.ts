@@ -66,18 +66,20 @@ export class Github {
     }
     return (await res.json()) as any
   }
-  async *pages(path: string) {
+  async *pages(path: string, field?: 'check_runs') {
     for (let page = 1; page <= 100; page++) {
-      const items = await this.api(
+      const response = await this.api(
         path + (path.includes('?') ? '&' : '?') + 'per_page=100&page=' + page,
       )
+      const items = field ? response[field] : response
+      if (!Array.isArray(items)) throw Error('GitHub 响应缺少分页数据')
       yield* items
       if (items.length < 100) return
     }
     throw Error('分页过多，保留游标')
   }
   async publish(w: Workspace, summary: string) {
-    const origin = await git(w.path, 'remote', 'get-url', '--push', 'origin')
+    const origin = await git(w.path, 'remote', 'get-url', '--push', '--all', 'origin')
     const repo = this.cfg.repository.toLowerCase()
     if (
       ![
@@ -201,21 +203,33 @@ export class Github {
     h.db.set('github', 'cursor', until)
   }
   async checks(sha: string, pr?: any, branch?: string) {
-    const { check_runs } = await this.api('/commits/' + sha + '/check-runs?per_page=100')
-    const facts = check_runs.map((x: any) => [x.id, x.status, x.conclusion]).sort()
+    // Commit the check snapshot only after every page succeeds.
+    const byId = new Map<number, [number, string, string | null]>()
+    for await (const check of this.pages('/commits/' + sha + '/check-runs', 'check_runs')) {
+      byId.set(check.id, [check.id, check.status, check.conclusion])
+    }
+    const facts = [...byId.values()].sort((a, b) => a[0] - b[0])
     const signature = key(sha, JSON.stringify(facts))
-    const id = 'ci:' + (pr?.number ?? branch)
+    const id = pr ? 'ci:pr:' + pr.number : 'ci:branch:' + branch
     const db = this.host.db
     if (db.get('github', id) === signature) return
-    const summary = 'CI ' + sha + ' ' + JSON.stringify(facts)
+    const failed = facts.filter(
+      ([, , result]) => result && ['failure', 'timed_out', 'action_required'].includes(result),
+    )
+    const summary = 'CI ' + sha + ' ' + JSON.stringify({ checks: facts.length, failed })
     db.atomic(() => {
       db.set('github', id, signature)
-      const rev = Date.now()
-      if (
-        pr &&
-        facts.some((x: string[]) => ['failure', 'timed_out', 'action_required'].includes(x[2]))
-      ) {
-        this.host.engine.receive(ciTrigger(pr, rev, summary))
+      // One poll can see multiple PRs and multiple state transitions in the same millisecond.
+      const rev = Math.max(Date.now(), (db.get<number>('github', id + ':revision') ?? 0) + 1)
+      db.set('github', id + ':revision', rev)
+      if (pr) {
+        const seen = db.get<{ sha: string; ids: number[] }>('github', id + ':failures')
+        const previous = new Set(seen?.sha === sha ? seen.ids : [])
+        const failures = failed.map((f) => f[0])
+        db.set('github', id + ':failures', { sha, ids: failures })
+        if (failures.some((x) => !previous.has(x))) {
+          this.host.engine.receive(ciTrigger(pr, rev, summary))
+        }
       } else if (branch) {
         const t = branchCiTrigger(
           branch,

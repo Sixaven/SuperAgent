@@ -4,6 +4,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { join } from 'node:path'
 import { latestAssignment, type WorkerReport } from './core/index.ts'
+import { settle, type Execution as Active } from './settle.ts'
 import { Server, tool } from './codex.ts'
 import { Store, type Job } from './store.ts'
 import { build, local } from './engine.ts'
@@ -26,7 +27,6 @@ const report = tool(
   'Report progress or a final result. For blocked describe what needs a human.',
   { state: { type: 'string', enum: ['progress', 'ready', 'blocked', 'failed'] }, summary: str },
 )
-type Active = { thread: string; turn?: string; ref: string; children: Set<string> }
 export class Host {
   engine
   busy = new Set<string>()
@@ -246,32 +246,39 @@ export class Host {
   }
   steering = new Map<string, Promise<void>>()
   async interrupt(a: Active) {
+    a.stopping = true
     this.server.cancelApprovals(a.thread)
     for (const child of a.children) this.server.cancelApprovals(child)
     if (a.turn) await this.server.call('turn/interrupt', { threadId: a.thread, turnId: a.turn })
   }
   async drain(a: Active) {
-    for (const threadId of a.children) {
-      for (let n = 0; ; n++) {
-        const { thread } = await this.server.call('thread/read', { threadId, includeTurns: true })
-        if (thread.status.type !== 'active') break
-        if (n === 0 && thread.turns.at(-1))
-          await this.server.call('turn/interrupt', { threadId, turnId: thread.turns.at(-1).id })
-        if (n >= 30) throw Error('子会话尚未收尾，请核对 ' + threadId)
-        await new Promise((r) => setTimeout(r, 500))
-      }
-    }
+    await settle(this.server, a)
+  }
+  async finishPending(id: string) {
+    const pending = this.db.get<{ thread?: string; ref: string; children: string[] }>(
+      'unsettled',
+      id,
+    )
+    if (!pending) return false
+    await this.drain({
+      thread: pending.thread ?? this.db.get<string>('session', id) ?? '',
+      ref: pending.ref,
+      stopping: true,
+      children: new Set(pending.children),
+    })
+    this.db.remove('unsettled', id)
+    this.db.log(id, '会话与后台终端已收尾')
+    return true
   }
   async execute(j: Job) {
     if (j.kind === 'assessment') return this.assess(j)
     const { id, ref } = j
     let t = this.current(j)
     if (!t) return
-    const unsettled = this.db.get<{ children: string[] }>('unsettled', id)
-    if (unsettled) {
-      await this.drain({ thread: '', ref, children: new Set(unsettled.children) })
-      this.db.remove('unsettled', id)
+    if (this.db.get('unsettled', id)) {
+      await this.finishPending(id)
     }
+    if (!this.current(j)) return
     const w = await prepare(this.repo, this.home, id, this.db.get('tree', id))
     this.db.set('tree', id, w)
     if (!this.current(j)) return
@@ -338,6 +345,9 @@ export class Host {
         this.engine.inputsRead(id, ids)
       })
       if (status !== 'completed') throw Error(status)
+    } catch (e) {
+      active.stopping = true
+      throw e
     } finally {
       this.server.handlers.delete(thread)
       active.turn = undefined
@@ -345,7 +355,7 @@ export class Host {
       try {
         await this.drain(active)
       } catch (error) {
-        this.db.set('unsettled', id, { id, ref, children: [...active.children] })
+        this.db.set('unsettled', id, { id, ref, thread, children: [...active.children] })
         throw error
       }
     }
