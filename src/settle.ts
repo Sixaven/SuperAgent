@@ -10,6 +10,7 @@ export type Execution = {
   reported?: boolean
   started?: boolean
   statusOnly?: boolean
+  delegation?: { stop(): void }
 }
 type Rpc = Pick<Server, 'call' | 'cancelApprovals'>
 

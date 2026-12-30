@@ -1,3 +1,4 @@
+import type { Finding } from './delegate.ts'
 import type { Host } from './host.ts'
 import { dashboard, tree, tokens, timeline, status } from './ui/activity.ts'
 import { review } from './ui/review.ts'
@@ -13,6 +14,7 @@ export const help = [
   '  /show 编号 进度和日志                    /tell 编号 追加指令',
   '  /problems 研判失败记录                   /reassess 决策号 重新研判',
   '  /dismiss 决策号 隐藏研判失败记录',
+  '  /tasks 编号 查看委派内容和子任务结论',
   '  /status 编号 请求等待中的执行者汇报',
   '  /settle 编号 重新核对并清理未收尾的终端',
   '  /stop 编号 取消任务                      /retry 编号 重试',
@@ -102,6 +104,24 @@ export async function command(h: Host, line: string) {
   const t = h.get(id),
     w = db.get<Workspace>('tree', t.id)
   switch (cmd) {
+    case '/tasks':
+      return (
+        db
+          .list<Finding>('delegates:' + t.id)
+          .map((r) =>
+            [
+              (r.thread ?? r.id).slice(-8),
+              { running: '执行中', failed: '失败', interrupted: '中断', completed: '已完成' }[
+                r.state
+              ],
+              r.task,
+              r.result,
+            ]
+              .filter(Boolean)
+              .join('  '),
+          )
+          .join('\n') || '没有委派记录'
+      )
     case '/watch':
       return dashboard(h, t)
     case '/tree':

@@ -26,7 +26,7 @@ try {
     h.submit(
       '独立的文件创建验收任务。只在当前工作目录新增 result.txt，内容只有 ' +
         name +
-        '，允许末尾换行。请直接完成并读回核对，不要创建其他文件。',
+        '，允许末尾换行。请用 orchestrator_delegate 委派一个只读子任务核对验收条件，再完成并读回核对，不要创建其他文件。',
       name,
     )
   }
@@ -46,6 +46,10 @@ try {
     console.log(agents + '\n' + usage)
     assert.match(agents, /Worker .*tokens/)
     assert.match(agents, /└─ Agent /)
+    assert.ok(
+      db.list<{ state: string }>('delegates:' + t.id).some((d) => d.state === 'completed'),
+      'missing delegated result',
+    )
     const worktree = db.get<Workspace>('tree', t.id)!
     assert.equal(t.ended?.outcome, 'completed', t.assignments.at(-1)?.report?.summary)
     assert.equal(readFileSync(join(worktree.path, 'result.txt'), 'utf8').trim(), t.origin.triggerId)

@@ -1,3 +1,5 @@
+import { RoutingContext, reports } from '../src/context.ts'
+import { Delegation } from '../src/delegate.ts'
 import { EventEmitter } from 'node:events'
 import { test, expect, vi } from 'vitest'
 import { Server } from '../src/codex.ts'
@@ -43,7 +45,9 @@ test('interrupted work requires a human before retry and preserves assignment hi
   const [job] = db.list<Job>('queue')
   e.assignmentStarted(job.id, job.ref)
   db.set('inflight', job.key, job)
+  db.set('delegates:' + job.id, 'sub', { id: 'sub', task: 'inspect', state: 'running' })
   await h.init()
+  expect(await command(h, '/tasks ' + job.id)).toContain('宿主中断')
   expect(db.list('queue')).toHaveLength(0)
   expect(h.get(job.id).attention).toBeTruthy()
   await command(h, '/retry ' + job.id)
@@ -402,4 +406,136 @@ test('status-only dispatch uses a read-only turn, cannot publish, then restores 
     prepare.mockRestore()
     db.db.close()
   }
+})
+test('router quotes a worker result, and context subscriptions do not acquire the source request', async () => {
+  const { h, db, server, id } = accepted()
+  h.engine.report(id, { state: 'ready', summary: 'existing evidence' })
+  h.engine.receive(local('follow-on change', 'next'))
+  h.engine.evaluateDue()
+  const j = db.list<Job>('queue').find((j) => j.kind === 'assessment')!
+  server.open = async (_cwd, _tools, write) => (write ? 'worker' : 'router')
+  server.run = async (thread, prompt, start) => {
+    start!('t')
+    const call = server.handlers.get(thread)!
+    expect(prompt).toContain('existing evidence')
+    if (thread === 'router') {
+      await expect(
+        call('orchestrator_note', { source: id, fact: 'invented' }, 't'),
+      ).rejects.toThrow()
+      await call('orchestrator_note', { source: id, fact: 'existing evidence' }, 't')
+      await call(
+        'orchestrator_route',
+        { kind: 'accept', scope: 'new scope', title: 'second', reason: 'ok' },
+        't',
+      )
+    } else {
+      expect(prompt).toContain('local:original')
+      await expect(call('orchestrator_follow', { thread: 'local:other' }, 't')).rejects.toThrow()
+      await call('orchestrator_follow', { thread: 'local:original' }, 't')
+      await call('orchestrator_report', { state: 'waiting', summary: 'awaiting review' }, 't')
+    }
+    return 'completed'
+  }
+  await h.assess(j)
+  const target = db.tickets.list().find((t) => t.id !== id)!
+  expect(target.inputs.map((i) => i.kind)).toEqual(['note'])
+  const prepare = vi.spyOn(ws, 'prepare').mockResolvedValue({
+    path: 'demo',
+    branch: 'test',
+    base: 'base',
+    target: 'main',
+    id: target.id,
+  })
+  vi.spyOn(h, 'drain').mockResolvedValue()
+  try {
+    await h.execute(db.list<Job>('queue').find((j) => j.kind === 'launch')!)
+    h.engine.receive(local('discussion', 'more', 'original'))
+    const t = h.get(target.id)
+    expect(h.inputs(t, t.undelivered)).toContainEqual(
+      expect.objectContaining({ text: 'discussion', context: true, canHandback: false }),
+    )
+    expect(t.mandate.scope).toBe('new scope')
+    h.engine.report(t.id, { state: 'ready', summary: 'closed' })
+    h.engine.receive(local('another', 'later', 'original'))
+    expect(h.get(t.id).ended).toBeTruthy()
+  } finally {
+    prepare.mockRestore()
+    db.db.close()
+  }
+})
+test('the upstream relay skips progress, caps results and rejects obsolete evidence', () => {
+  const { h, db, id } = accepted()
+  h.engine.report(id, { state: 'progress', summary: 'progress' })
+  expect(reports(db)).toEqual([])
+  h.engine.report(id, { state: 'waiting', summary: 'a'.repeat(650) + 'full result' })
+  const ctx = new RoutingContext(db)
+  expect(ctx.available[0].body.summary).toHaveLength(600)
+  expect(() => ctx.stage(id, 'full result')).toThrow()
+  expect(() => ctx.read('ticket/not-offered/result')).toThrow()
+  expect(ctx.read('ticket/' + id + '/result')).toContain('full result')
+  ctx.stage(id, 'full result')
+  h.engine.report(id, { state: 'blocked', summary: 'changed', question: 'need help' })
+  expect(reports(db)[0].body.kind).toEqual('worker_attention')
+  expect(() => ctx.deliver(h.engine, 'missing')).not.toThrow()
+  expect(db.list('shared')).toEqual([])
+  db.db.close()
+})
+test('parallel delegation binds each read-only result to its own task, including partial failures', async () => {
+  const { h, db, id, server } = accepted()
+  let serial = 0
+  server.open = vi.fn(async () => 'child' + ++serial)
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  server.run = async (thread, _, start) => {
+    start!('turn')
+    if (thread === 'child1') await gate
+    if (thread === 'child2') throw Error('offline')
+    if (thread === 'child3') release()
+    server.emit('event', 'item/completed', {
+      threadId: thread,
+      turnId: 'turn',
+      item: { type: 'agentMessage', text: 'answer ' + thread },
+    })
+    return 'completed'
+  }
+  const run = { thread: 'worker', ref: 'ref', children: new Set<string>() }
+  const d = new Delegation(server, db, id, run, 'worktree', 'scope')
+  await expect(d.launch(['one', 'one'])).rejects.toThrow()
+  const batch = d.launch(['a', 'b', 'c'])
+  await expect(d.launch(['d'])).rejects.toThrow()
+  const result = JSON.parse(await batch)
+  expect(result.map((i: any) => i.result)).toEqual([
+    'answer child1',
+    'Error: offline',
+    'answer child3',
+  ])
+  expect(server.open).toHaveBeenCalledWith('worktree', [], false)
+  expect(run.children.size).toBe(3)
+  expect(await command(h, '/tasks ' + id)).toContain('answer child3')
+  expect(server.listenerCount('event')).toBe(1)
+  await expect(d.launch(['d'])).rejects.toThrow()
+  db.db.close()
+})
+test('stopping the worker interrupts delegated turns and detaches their listeners', async () => {
+  const { h, db, id, server } = accepted()
+  server.open = async () => 'child'
+  server.input = Server.prototype.input
+  server.run = Server.prototype.run
+  server.cancelApprovals = vi.fn()
+  server.call = vi.fn(async (method) => {
+    if (method === 'turn/start')
+      server.emit('event', 'turn/started', { threadId: 'child', turn: { id: 't' } })
+    return { turn: { id: 't' } }
+  })
+  const run = { thread: 'worker', ref: 'ref', children: new Set<string>() }
+  const d = new Delegation(server, db, id, run, 'worktree', 'scope')
+  const batch = d.launch(['check'])
+  await vi.waitFor(() => expect(server.call).toHaveBeenCalled())
+  await h.interrupt({ ...run, delegation: d })
+  expect(JSON.parse(await batch)[0].state).toEqual('interrupted')
+  expect(server.call).toHaveBeenCalledWith('turn/interrupt', { threadId: 'child', turnId: 't' })
+  expect(server.listenerCount('event')).toBe(1)
+  db.db.close()
 })

@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "probe:delegate":"node --experimental-transform-types src/probe-delegate.ts",
     "probe:parallel":"node --experimental-transform-types src/probe-parallel.ts",
     "probe:stop":"node --experimental-transform-types src/probe-stop.ts",
     "test": "vitest run",
