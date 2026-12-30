@@ -1,4 +1,5 @@
 import { link, mail } from './inbox.ts'
+import { showCheckpoint } from './handoff.ts'
 import type { Finding } from './delegate.ts'
 import type { Host } from './host.ts'
 import { dashboard, tree, tokens, timeline, status } from './ui/activity.ts'
@@ -15,6 +16,7 @@ export const help = [
   '  /show 编号 进度和日志                    /tell 编号 追加指令',
   '  /problems 研判失败记录                   /reassess 决策号 重新研判',
   '  /dismiss 决策号 隐藏研判失败记录',
+  '  /health 模型退避状态                    /handoff 编号 查看交接记录',
   '  /inbox 查看待送达通知                    /follow 接收工单 来源工单',
   '  /unfollow 接收工单 来源工单               /links 查看协作关系',
   '  /tasks 编号 查看委派内容和子任务结论',
@@ -30,6 +32,7 @@ export async function command(h: Host, line: string) {
   const [cmd, id, ...parts] = line.trim().split(/\s+/)
   const db = h.db
   if (cmd === '/help') return help
+  if (cmd === '/health') return h.recovery.health()
   if (cmd === '/inbox')
     return (
       mail(db)
@@ -131,6 +134,8 @@ export async function command(h: Host, line: string) {
       link(db, t.id, source.id)
       return '已订阅后续报告，仅传递上下文'
     }
+    case '/handoff':
+      return showCheckpoint(db, t)
     case '/tasks':
       return (
         db

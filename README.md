@@ -24,6 +24,8 @@ npm start
 | `/show 编号`、`/diff 编号` | 查看执行记录、目录、变更和最新交付哈希。编号可用唯一前缀。 |
 | `/tell 编号 内容` | 补充要求。活跃会话尝试追加指令，轮次变化时在后续轮次处理。已完成的本地工单可重新打开。 |
 | `/approvals`、`/approve 请求号`、`/deny 请求号` | 核对单次命令或文件审批。额外权限扩张请求默认拒绝。 |
+| `/health` | 查看 Codex 内部额度等待、账号复查时间及排队重试，时间均为 UTC。 |
+| `/handoff 编号` | 查看最近一次交接的成果、验证、下一步和待答复问题。 |
 | `/inbox` | 查看主会话下一批待投递通知，最多 12 条。 |
 | `/follow 接收工单 来源工单`、`/unfollow 接收工单 来源工单` | 订阅或取消后续报告。订阅可能唤醒 Worker 并消耗模型额度。 |
 | `/links` | 查看报告订阅，箭头由来源指向接收方。 |
@@ -35,7 +37,7 @@ npm start
 | `/merge 编号 完整提交哈希` | 仅允许在原目标分支、两边都干净且 SHA 未变时快进合并。分叉时保留两边，交由用户处理。 |
 | `/quit`、`/shutdown` | 关闭界面保留后台，或空闲时关闭后台。修改配置后需重启后台。 |
 
-也可以执行 `npm start -- --once /list`。命令行模式也会启动后台。启动不会安装系统服务，不承诺重启电脑后自动运行。后台异常退出后，下次启动将未完成的写入标为待核对，先检查 worktree、执行记录、Git 历史和 PR，再决定是否重试。不会自行删除工单分支或工作区。
+也可以执行 `npm start -- --once /list`。命令行模式也会启动后台。启动不会安装系统服务，不承诺重启电脑后自动运行。后台异常退出后，下次启动按执行阶段核对未完成工单。标为待核对的工单应先检查 worktree、执行记录、Git 历史和 PR，再决定是否重试。不会自行删除工单分支或工作区。
 
 ## 主会话、Worker 和委派
 
@@ -55,7 +57,7 @@ npm start
 [收件箱](src/inbox.ts) 复用原版 [notices.ts](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/app/notices.ts) 的 followupRelay、reportRelay 和原版 [执行器](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/executor/dsh.ts) 的人工输入判定。以下投递和唤醒由 Codex 适配层实现。
 
 - 人工追加、提问和结果通知与工单变更在同一 SQLite 事务中保存。主会话空闲时按批通过 `thread/inject_items` 追加到历史，不额外启动模型轮次。投递失败后保留通知，30 秒后重试，或在下一次研判中携带。只有成功的批次才确认。远端收到但本机未记下确认时可能重复投递。通知只作参考，不授权派工。
-- Worker 可用 `orchestrator_background` 启动一次只读调查，继续独立工作，然后报告 waiting 并结束当前轮次。该批结束且收尾成功后，结果通过原版 `Engine.note` 写回原工单，与待处理的人工补充一起在同一线程继续。运行中新增的输入优先尝试 `turn/steer`，失败或回执过晚时留给下一轮。宿主异常退出仍按原有人工核对流程处理。
+- Worker 可用 `orchestrator_background` 启动一次只读调查，继续独立工作，然后报告 waiting 并结束当前轮次。该批结束且收尾成功后，结果通过原版 `Engine.note` 写回原工单，与待处理的人工补充一起在同一线程继续。运行中新增的输入优先尝试 `turn/steer`，失败或回执过晚时留给下一轮。后台调查中断后可用 `/tasks` 核对保留的记录。
 - [后台检查](src/settle.ts) 在 Worker 报告 waiting 或未给最终报告时检查 App Server 可见的终端和子线程。后台活动仍占用 Worker 名额。观察到的活动全部结束后合并唤醒，终端消失只表示不再运行，退出码需另行核对。最长观察 30 分钟，超限时尝试中断并清理，成功后进入等待，清理失败用 `/settle` 核对。与原版不同，这里也会中断超时的子线程。自建只读委派仍有十分钟的独立限制。
 - 例如 `/follow bbbb aaaa` 让工单 bbbb 接收 aaaa 后续的非进度报告。只转发状态及前 600 字符，不共享分支和写权限。相邻相同报告去重，禁止循环订阅。已结束或等待审查的接收方跳过转发，失败和受阻状态遵循原版自动输入暂缓规则。`/unfollow bbbb aaaa` 只取消未来转发。这是本项目额外提供的显式工单订阅，与原版讨论线程订阅独立。
 
@@ -64,7 +66,7 @@ npm start
 - `/tell` 只将人工要求交给指定工单。执行者已经提交最终报告时，追加内容留到下一轮。新线程可用 `orchestrator_handback` 退回超出授权范围的独立要求。原版 [followupOwners](src/core/model.ts) 判断还有哪些执行者负责，最后一个执行者退回后由 [Evals](src/core/evals.ts) 重新排队。主会话重新研判是否立项。退回不会复制原工单的工作区或未合并代码。
 - 同一批消息里只有一条明确指向某个工单时，主会话可以单独附加该消息。其余消息交回原版引擎重评。批量研判不允许直接停止工单，可用 `/stop` 单独指定。
 - 研判从 Codex 开始轮次时计时。超过 180 秒未决策，原版引擎最多重新排队两次。宿主中断旧轮次并换用新的只读线程。连续超时或研判出错后使用 `/problems` 检查。对同一批消息只要一条已经进入其他研判，就拒绝整批重放。
-- 追加消息在启动轮次前投递失败时，查看 `/show` 后使用 `/retry`。原版 [Assignments](src/core/assignments.ts) 记录失败，[Tickets](src/core/tickets.ts) 保留待投递输入并创建下一次执行记录。后台异常退出仍需人工核对后重试。
+- 追加消息在启动轮次前投递失败时，查看 `/show` 后使用 `/retry`。原版 [Assignments](src/core/assignments.ts) 记录失败，[Tickets](src/core/tickets.ts) 保留待投递输入并创建下一次执行记录。
 - 升级前先在空闲时执行 `/shutdown`，然后重新启动。已创建的 Codex 线程沿用原工具集合，退回和等待事件能力适用于升级后首次创建执行线程的工单。
 
 ## 跟踪和审查工单
@@ -84,6 +86,15 @@ npm start
 - 仅支持 github.com。Checks 每页读取 100 项，分页失败时保留上一份快照。相同提交上已知的失败项不会因其他检查变化重复派发。推送前要求 origin 仅有一个推送地址且与配置匹配。API 限流或网络中断时延迟重试。使用相同工单分支核对已存在的 PR，外部操作与 SQLite 不能跨系统原子提交。断网后应通过 /log 和远程仓库核对。
 - 这是本机个人开发工具。Agent 可以在工作区执行目标仓库命令。仅对可信代码使用。通过委派工具创建的子线程使用只读沙箱，模型原生派生的其他线程仍依赖其自身权限配置，工作树隔离以工单为单位。默认策略只接收明确授权的开发请求，不自动认领陌生人消息。
 
+## 故障恢复和上下文交接
+
+[恢复调度](src/recovery.ts) 使用原版 [瞬时错误判定](src/transient.ts) 和 [RetryHealth](src/app/retry-health.ts)。原版的 RetryHealth 只跟踪额度重试，Codex 的账户复查、持久化排队和线程切换由本地适配层实现。
+
+- 模型端明确返回连接故障、408、429、5xx 或过载时，主会话和 Worker 可在 15、30、60 秒后最多重试三次。等待不占执行名额。Codex 内部还在重试时宿主不另开轮次。工作区准备、已提交最终报告的轮次、收尾、Git 和 PR 发布不走这条重试路径。子任务失败仍由 Worker 汇总。
+- 收到 `usageLimitExceeded` 后暂缓本仓库新的研判和 Worker 调度。首次复查至少等一分钟，若已知耗尽窗口则等到重置时间之后。只有 `account/rateLimits/read` 显式返回 `ordinaryUsageAllowed: true` 才继续，拒绝、未知或读失败时每五分钟再查一次。后台不自动切换模型或启用额外额度。会话预算、支出上限和认证错误需要人工处理。等待中的队列和复查时间会持久化，关闭后台期间不会运行。
+- 新 Worker 可调用 `orchestrator_handoff` 写入[交接记录](src/handoff.ts)。普通进度保留待答问题，明确清除或就绪时解除。用户可用 `/tell` 答复。上下文溢出时，Worker 必须有本次执行的交接才会自动换线程，每个执行记录最多一次。恢复信息包括目标、范围、交接、上一报告、待答问题、最近五条已读人工输入摘要和已有交付哈希。主会话可从研判候选重建。历史为有限摘要，恢复后仍需核对文件和外部状态。
+- 宿主重启时，正在打开模型线程或停在交接点的运行中工单，若无待答问题及未收尾标记，交给原版 `assignmentInterrupted` 判断重启或继续投递。其他遗留写入进入人工核对。若看到发布中断，先查远端是否已有分支或 PR。App Server 断开时后台退出，下次 `npm start` 恢复。升级前可在空闲时使用 `/shutdown`，新工具仅对升级后创建的 Worker 线程生效。
+
 ## 停止与收尾
 
 `/stop` 发出中断后，正在执行的工单先进入收尾阶段。宿主检查子线程状态和 App Server 报告的后台终端。正常交付时等待终端退出，中断时清理关联终端并核对结果。仍有终端或接口异常时保留记录，禁止本地合并。使用 `/show 编号` 检查详情，再用 `/settle 编号` 重试。宿主只处理 App Server 管理的终端，不能保证发现独立脱离会话的外部进程。
@@ -100,11 +111,12 @@ npm start
 
 `npm run verify` 校验上游文件，`npm run check` 检查类型，`npm run format:check` 检查自有代码，`npm test` 运行离线测试。只在需要真实模型验证时使用 `npm run probe`，它会创建真实会话并消耗额度。协议变化时可运行 `codex app-server generate-ts --experimental --out .local/protocol` 对照本机类型。
 
-另外四个可选实测会调用真实 Codex，消耗账号额度。测试材料保存在本仓库忽略的 .local 目录，均不触碰目标仓库。
+另外五个可选实测会调用真实 Codex，消耗账号额度。测试材料保存在本仓库忽略的 .local 目录，均不触碰目标仓库。
 
+- `npm run probe:recovery` 在临时仓库为 Worker 首轮注入一次模拟 503，检查至少等待 15 秒后调用真实 Codex、写入交接并完成异步交付。
 - `npm run probe:background` 在临时仓库验证一次异步委派、同一执行记录恢复、模块交付和通知清空。
 - `npm run probe:delegate` 在临时仓库提交跨模块教材统计任务，不指定委派数量或角色，检查至少两个子任务完成、四个文件交付和原始分支不变。此探针依赖模型判断，可能因拆分方式不同而失败。
 - `npm run probe:parallel` 在临时 Git 仓库发起两张工单，验证真实轮次重叠、相同文件名内容互不干扰、提交与工单匹配。
 - `npm run probe:stop` 委派子 Agent 执行一个写入自身 PID 的定时进程，中断父会话，核对线程、终端列表和进程是否提前退出。
 
-上游 [DeepSeek SuperAgent 原型](https://github.com/deepseek-ai/dsh-superagent-prototype/tree/8c32a9dc5d72c033816c6a8110b37f40cf94fba4) 采用 [MIT 许可](LICENSE.deepseek)。[校验清单](UPSTREAM.sha256) 包括未修改的 src/core、GitHub 事件与文本工具、两套上游测试及许可证。保留原版源码风格。SQLite 适配、宿主、终端和 Codex 协议为本项目实现。
+上游 [DeepSeek SuperAgent 原型](https://github.com/deepseek-ai/dsh-superagent-prototype/tree/8c32a9dc5d72c033816c6a8110b37f40cf94fba4) 采用 [MIT 许可](LICENSE.deepseek)。[校验清单](UPSTREAM.sha256) 包括未修改的 src/core、src/app/retry-health.ts、GitHub 事件与文本工具、两套上游测试及许可证。保留原版源码风格。SQLite 适配、宿主、终端和 Codex 协议为本项目实现。

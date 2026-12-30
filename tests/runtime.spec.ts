@@ -1,3 +1,4 @@
+import { ModelFailure, type Retry } from '../src/recovery.ts'
 import { mail, acknowledge } from '../src/inbox.ts'
 import { untilQuiet, type Execution } from '../src/settle.ts'
 import { RoutingContext, reports } from '../src/context.ts'
@@ -772,4 +773,305 @@ test('all active-worker sources steer once and a late receipt preserves the inpu
   await h.steering.get(id)
   expect(h.get(id).undelivered).toHaveLength(1)
   db.db.close()
+})
+test('a transient failure resumes the same assignment after persisted 15/30/60s waits, then stops', async () => {
+  const { db, h, id, job, server } = accepted()
+  const prepare = vi
+    .spyOn(ws, 'prepare')
+    .mockResolvedValue({ path: 'demo', branch: 'test', base: 'base', target: 'main', id })
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(1000000)
+  let now = Date.now()
+  server.open = vi.fn(async () => 'worker')
+  server.run = vi.fn(async (_thread: string, _text: string, start?: (id: string) => void) => {
+    start?.('turn')
+    throw new ModelFailure({
+      message: 'outage',
+      codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 503 } },
+    })
+  })
+  vi.spyOn(h, 'drain').mockResolvedValue()
+  try {
+    db.queue('launch', id, job.ref)
+    for (const delay of [15000, 30000, 60000]) {
+      h.tick()
+      await vi.waitFor(() => expect(h.busy.size).toBe(0))
+      const retry = db.get<Retry>('retry', job.ref)!
+      expect(retry.due).toBe(now + delay)
+      expect(db.list('inflight')).toEqual([])
+      h.tick()
+      expect(h.busy.size).toBe(0)
+      now += delay
+      clock.mockReturnValue(now)
+    }
+    h.tick()
+    await vi.waitFor(() => expect(h.busy.size).toBe(0))
+    expect(server.run).toHaveBeenCalledTimes(4)
+    expect(server.open).toHaveBeenCalledTimes(1)
+    expect(h.get(id).assignments).toHaveLength(1)
+    expect(h.get(id).assignments[0].report?.state).toBe('failed')
+    expect(db.list('retry')).toEqual([])
+    expect(db.list('queue')).toEqual([])
+  } finally {
+    prepare.mockRestore()
+    clock.mockRestore()
+    db.db.close()
+  }
+})
+test('budget signal uses the exhausted window, survives restart and never duplicates native retries', async () => {
+  const { db, h, id, job, server } = accepted()
+  const reset = Math.ceil(Date.now() / 1000) + 300
+  server.emit('event', 'account/rateLimits/updated', {
+    rateLimits: {
+      primary: { usedPercent: 100, resetsAt: reset },
+      secondary: { usedPercent: 90, resetsAt: reset + 90 },
+    },
+  })
+  const info = { message: 'quota', codexErrorInfo: 'usageLimitExceeded' }
+  server.emit('event', 'turn/started', { threadId: 'worker', turn: { id: 't' } })
+  server.emit('event', 'error', { threadId: 'worker', turnId: 't', willRetry: true, error: info })
+  expect(await command(h, '/health')).toContain('内部额度退避')
+  expect(db.list('queue')).toEqual([])
+  server.emit('event', 'turn/completed', { threadId: 'worker', turn: { id: 't' } })
+  expect(h.recovery.native.list()).toEqual([])
+  const retry = h.recovery.schedule(job, new ModelFailure(info))
+  expect(retry?.due).toBe(reset * 1000 + 1000)
+  const next = fixture()
+  const restored = new Host(db, 'repo', 'home', [], next.server)
+  await restored.init()
+  const work = vi.spyOn(restored, 'execute').mockResolvedValue()
+  restored.tick()
+  expect(work).not.toHaveBeenCalled()
+  expect(await command(restored, '/watch ' + id)).toContain('额度等待')
+  await command(restored, '/stop ' + id)
+  restored.tick()
+  expect(db.list('retry')).toEqual([])
+  next.db.db.close()
+  db.db.close()
+})
+test('hard limits, auth and workspace errors do not schedule automatic replay', () => {
+  const { h, db, job } = accepted()
+  for (const kind of [
+    'unauthorized',
+    'sessionBudgetExceeded',
+    'apiKeySpendLimitExceeded',
+    'projectSpendLimitExceeded',
+    'sandboxError',
+    'contextWindowExceeded',
+  ]) {
+    expect(
+      h.recovery.schedule(
+        job,
+        new ModelFailure({ message: '503 rate limit', codexErrorInfo: kind }),
+      ),
+    ).toBeUndefined()
+  }
+  expect(h.recovery.schedule(job, new Error('git push ECONNRESET'))).toBeUndefined()
+  expect(db.list('retry')).toEqual([])
+  db.db.close()
+})
+test('restart at a checkpoint uses upstream interruption and prepends its recovery instruction', async () => {
+  const { db, h, id, job } = accepted()
+  h.engine.report(id, { state: 'progress', summary: 'inspected' })
+  db.set('inflight', job.key, { ...job, phase: 'handoff' })
+  await h.init()
+  const t = h.get(id)
+  expect(t.assignments[0].endedReason).toBe('hostRestarted')
+  expect(t.assignments).toHaveLength(2)
+  expect(h.inputs(t, t.undelivered)[0]).toMatchObject({
+    kind: 'text',
+    text: expect.stringContaining('Do not repeat'),
+  })
+  expect(db.list<Job>('queue').filter((j) => j.kind === 'launch')).toHaveLength(1)
+  db.db.close()
+})
+test('a saved checkpoint and human decision survive context rotation without losing the mandate', async () => {
+  const { h, db, server, id, job } = accepted()
+  const prepare = vi
+    .spyOn(ws, 'prepare')
+    .mockResolvedValue({ path: 'demo', branch: 'test', base: 'base', target: 'main', id })
+  vi.spyOn(h, 'drain').mockResolvedValue()
+  let opened = 0
+  server.open = async () => 'session' + ++opened
+  server.run = async (thread, prompt, start) => {
+    start!('turn')
+    const call = server.handlers.get(thread)!
+    if (thread === 'session1') {
+      const data = {
+        completed: 'changed parser',
+        evidence: 'unit tests',
+        next: 'run integration',
+        human_action: 'Which target?',
+        question_for_trigger_id: '',
+      }
+      await call('orchestrator_handoff', data, 'turn')
+      await call('orchestrator_report', { state: 'progress', summary: 'other progress' }, 'turn')
+      expect(h.get(id).attention?.question).toBe('Which target?')
+      throw new ModelFailure({ message: 'context', codexErrorInfo: 'contextWindowExceeded' })
+    }
+    expect(prompt).toContain('run integration')
+    expect(prompt).toContain('Which target?')
+    expect(prompt).toContain('original')
+    await call('orchestrator_report', { state: 'waiting', summary: 'paused' }, 'turn')
+    return 'completed'
+  }
+  try {
+    db.queue('launch', id, job.ref)
+    h.tick()
+    await vi.waitFor(() => expect(h.busy.size).toBe(0))
+    expect(await command(h, '/handoff ' + id)).toContain('unit tests')
+    expect(db.get('retired', 'session1')).toBeTruthy()
+    h.tick()
+    await vi.waitFor(() => expect(h.busy.size).toBe(0))
+    expect(db.get('session', id)).toBe('session2')
+    expect(h.get(id).assignments[0].report?.summary).toBe('paused')
+    expect(db.list('retry')).toEqual([])
+  } finally {
+    prepare.mockRestore()
+    db.db.close()
+  }
+})
+test('elapsed quota windows still require affirmative ordinary usage permission', async () => {
+  const { h, db, job, server } = accepted()
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(1000000)
+  try {
+    const retry = h.recovery.schedule(
+      job,
+      new ModelFailure({ codexErrorInfo: 'usageLimitExceeded' }),
+    )!
+    expect(retry.due).toBe(1060000)
+    const execute = vi.spyOn(h, 'execute').mockResolvedValue()
+    server.call = vi
+      .fn()
+      .mockResolvedValueOnce({ ordinaryUsageAllowed: null })
+      .mockRejectedValueOnce(Error('offline'))
+      .mockResolvedValueOnce({ ordinaryUsageAllowed: false })
+      .mockResolvedValueOnce({ ordinaryUsageAllowed: true })
+    for (const time of [1060000, 1360000, 1660000, 1960000]) {
+      clock.mockReturnValue(time)
+      h.tick()
+      h.tick()
+      await vi.waitFor(() => expect(h.recovery.checking).toBe(false))
+      expect(execute).not.toHaveBeenCalled()
+    }
+    expect(server.call).toHaveBeenCalledTimes(4)
+    expect(server.call).toHaveBeenCalledWith(
+      'account/rateLimits/read',
+      expect.objectContaining({ supportsLunaReserve: false }),
+    )
+    h.tick()
+    await vi.waitFor(() => expect(h.busy.size).toBe(0))
+    expect(execute).toHaveBeenCalledTimes(1)
+  } finally {
+    clock.mockRestore()
+    db.db.close()
+  }
+})
+test('App Server terminal errors preserve structured status and ignore intermediate retries', async () => {
+  const { db, server } = fixture()
+  server.input = Server.prototype.input
+  server.call = vi.fn(async () => {
+    server.emit('event', 'turn/started', { threadId: 'thread', turn: { id: 't' } })
+    server.emit('event', 'error', {
+      threadId: 'thread',
+      turnId: 't',
+      willRetry: true,
+      error: { message: 'try again' },
+    })
+    server.emit('event', 'turn/completed', {
+      threadId: 'thread',
+      turn: {
+        id: 't',
+        status: 'failed',
+        error: {
+          message: 'provider',
+          codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 502 } },
+        },
+      },
+    })
+    return { turn: { id: 't' } }
+  })
+  await expect(Server.prototype.run.call(server, 'thread', 'input')).rejects.toMatchObject({
+    kind: 'responseStreamDisconnected',
+    status: 502,
+  })
+  db.db.close()
+})
+test('assessor retries a rejected provider turn in the original eval and accepts exactly once', async () => {
+  const { h, db, server } = fixture()
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(1000)
+  server.open = async () => 'router'
+  let attempts = 0
+  server.run = async (thread, prompt, start) => {
+    start!('r')
+    if (++attempts === 1) throw new ModelFailure({ message: 'rate limit', status: 429 })
+    await server.handlers.get(thread)!(
+      'orchestrator_route',
+      { kind: 'accept', title: 'one', scope: 'scope', reason: 'ok' },
+      'r',
+    )
+    return 'completed'
+  }
+  try {
+    h.submit('task', 'task')
+    await vi.waitFor(() => expect(h.busy.size).toBe(0))
+    const evalId = h.engine.candidate('task')!.evalId
+    expect(db.get<Retry>('retry', evalId)?.due).toEqual(16000)
+    h.tick()
+    expect(attempts).toBe(1)
+    clock.mockReturnValue(16000)
+    h.tick()
+    await vi.waitFor(() => expect(h.busy.size).toBe(0))
+    expect(db.tickets.list()).toHaveLength(1)
+    expect(db.list<Job>('queue').map((i) => i.kind)).toEqual(['launch'])
+    expect(db.list('retry')).toHaveLength(0)
+  } finally {
+    clock.mockRestore()
+    db.db.close()
+  }
+})
+test('a publishing interruption stays blocked and cannot replay an external action', async () => {
+  const { db, h, id, job } = accepted()
+  h.publish = vi.fn()
+  db.set('inflight', job.key, { ...job, phase: 'publishing' })
+  await h.init()
+  h.tick()
+  expect(h.publish).not.toHaveBeenCalled()
+  expect(h.get(id).assignments[0].report?.state).toBe('blocked')
+  expect(db.list('queue')).toEqual([])
+  expect(db.list('retry')).toEqual([])
+  db.db.close()
+})
+test('even a 503 during publication cannot schedule a second publication', async () => {
+  const { db, h, server, id, job } = accepted()
+  db.queue('launch', id, job.ref)
+  const prepare = vi
+    .spyOn(ws, 'prepare')
+    .mockResolvedValue({ path: 'demo', branch: 'test', base: 'base', target: 'main', id })
+  const git = vi
+    .spyOn(ws, 'git')
+    .mockImplementation(async (_dir, op) => (op === 'rev-parse' ? 'new-head' : ''))
+  vi.spyOn(h, 'drain').mockResolvedValue()
+  h.publish = vi.fn().mockRejectedValue(new ModelFailure({ message: '503', status: 503 }))
+  server.open = async () => 'worker'
+  server.run = async (thread, prompt, start) => {
+    start!('t')
+    await server.handlers.get(thread)!(
+      'orchestrator_report',
+      { state: 'ready', summary: 'done' },
+      't',
+    )
+    return 'completed'
+  }
+  try {
+    h.tick()
+    await vi.waitFor(() => expect(h.busy.size).toBe(0))
+    expect(h.publish).toHaveBeenCalledTimes(1)
+    expect(h.get(id).assignments[0].report?.state).toBe('failed')
+    expect(db.list('retry')).toEqual([])
+    expect(db.list('queue')).toEqual([])
+  } finally {
+    prepare.mockRestore()
+    git.mockRestore()
+    db.db.close()
+  }
 })

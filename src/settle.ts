@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { Server } from './codex.ts'
 
 export type Execution = {
+  job?: import('./store.ts').Job
   thread: string
   turn?: string
   ref: string

@@ -1,3 +1,4 @@
+import { retryAt, type Retry } from '../recovery.ts'
 import type { Store } from '../store.ts'
 import type { Ticket } from '../core/index.ts'
 import { ticketStage, latestAssignment } from '../core/index.ts'
@@ -98,6 +99,13 @@ export function status(h: Host, t: Ticket) {
   if (h.db.get('unsettled', t.id)) return '待收尾 /settle'
   if (h.active?.get(t.id)?.background && !t.ended) return '等待后台结果'
   if (h.busy.has(t.id)) return t.ended ? '收尾中' : '执行中'
+  const assignment = latestAssignment(t)
+  if (!t.ended && assignment) {
+    const retry = h.db.get<Retry>('retry', assignment.id)
+    const until = retryAt(h.db, assignment.id)
+    if (until > Date.now() && (retry || assignment.state === 'pending' || t.undelivered.length))
+      return (retry?.mode ?? '额度等待') + ' ' + new Date(until).toISOString()
+  }
   const stage = ticketStage(t)
   if (stage.stage === 'idle' && latestAssignment(t)?.report?.state === 'waiting')
     return '等待事件 /status'

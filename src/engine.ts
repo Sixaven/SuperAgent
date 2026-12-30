@@ -27,12 +27,22 @@ export function build(db: Store, allowed: string[] = []) {
       },
       assessor: {
         request: (c) => db.queue('assessment', c.triggers[0].id, c.evalId),
-        release: (id) => db.remove('queue', 'assessment:' + id),
+        release: (id) => {
+          db.remove('queue', 'assessment:' + id)
+          db.remove('retry', id)
+          db.remove('rotated', id)
+        },
       },
       executor: {
         start: (t, a) => db.queue('launch', t.id, a.id),
         deliver: (t, a) => db.queue('delivery', t.id, a.id),
-        stop: (t, a) => db.queue('stop', t.id, a.id),
+        stop: (t, a) => {
+          db.remove('retry', a.id)
+          db.remove('rotated', a.id)
+          db.remove('queue', 'delivery:' + a.id)
+          db.remove('queue', 'launch:' + a.id)
+          db.queue('stop', t.id, a.id)
+        },
       },
       outbox: {
         send: (m) => {

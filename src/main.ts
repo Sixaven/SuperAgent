@@ -15,7 +15,8 @@ import {
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
 import { stripVTControlCharacters } from 'node:util'
-import { Store } from './store.ts'
+import { retryAt } from './recovery.ts'
+import { Store, type Job } from './store.ts'
 import { Host } from './host.ts'
 import { Github, config } from './github.ts'
 import { Navigation } from './ui/navigation.ts'
@@ -64,7 +65,15 @@ async function daemon() {
         if (req.secret !== secret || typeof req.line !== 'string') throw Error('本地连接认证失败')
         if (!ready || ending) throw Error('服务启动或关闭中')
         if (req.line === '/shutdown') {
-          if (h.server.approvals.size || h.busy.size || db.list('queue').length || polling)
+          if (
+            h.recovery.checking ||
+            h.server.approvals.size ||
+            h.busy.size ||
+            db
+              .list<Job>('queue')
+              .some((j) => j.kind === 'stop' || retryAt(db, j.ref) <= Date.now()) ||
+            polling
+          )
             throw Error('仍有任务运行，稍后重试')
           ending = true
           clearInterval(timer)

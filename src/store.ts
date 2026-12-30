@@ -9,6 +9,7 @@ import {
   type TriggerDisposition,
 } from './core/index.ts'
 export type Job = {
+  phase?: 'opening' | 'executing' | 'handoff' | 'settling' | 'publishing'
   key: string
   kind: 'launch' | 'delivery' | 'assessment' | 'stop'
   id: string

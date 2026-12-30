@@ -1,3 +1,4 @@
+import { ModelFailure } from './recovery.ts'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { EventEmitter, once } from 'node:events'
@@ -84,7 +85,7 @@ export class Server extends EventEmitter {
     if (!method) {
       const slot = this.pending.get(Number(id))
       this.pending.delete(Number(id))
-      if (error) slot?.fail(new Error(error.message))
+      if (error) slot?.fail(new ModelFailure(error))
       else slot?.ok(result)
       return
     }
@@ -184,7 +185,10 @@ export class Server extends EventEmitter {
       })
       turnId = turn.id
       const [result] = await finish
-      if (result.status === 'failed') throw Error(result.error?.message || 'Turn failed')
+      if (result.status === 'failed') {
+        if (result.error instanceof Error) throw result.error
+        throw new ModelFailure(result.error)
+      }
       return result.status as string
     } finally {
       signal?.removeEventListener('abort', cancelled)

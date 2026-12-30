@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "probe:recovery":"node --experimental-transform-types src/probe-background.ts --recovery",
     "probe:background":"node --experimental-transform-types src/probe-background.ts",
     "probe:delegate":"node --experimental-transform-types src/probe-delegate.ts",
     "probe:parallel":"node --experimental-transform-types src/probe-parallel.ts",
