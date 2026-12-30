@@ -1,10 +1,15 @@
 import type { Host } from './host.ts'
-import { ticketStage, latestAssignment } from './core/index.ts'
+import { dashboard, tree, tokens, timeline, status } from './ui/activity.ts'
+import { review } from './ui/review.ts'
+import { latestAssignment } from './core/index.ts'
 import { local } from './engine.ts'
 import { git, merge, type Workspace } from './workspace.ts'
 import { randomUUID } from 'node:crypto'
 export const help = [
   '  直接输入需求，或 /new 需求               /list 查看工单',
+  '  /watch 编号 实时跟踪                    /tree 编号 查看分工',
+  '  /timeline 编号 执行时间线               /tokens 编号 线程用量',
+  '  /review 编号 [文件序号] 逐文件审查       n 下一项  p 上一项  q 返回',
   '  /show 编号 进度和日志                    /tell 编号 追加指令',
   '  /settle 编号 重新核对并清理未收尾的终端',
   '  /stop 编号 取消任务                      /retry 编号 重试',
@@ -28,16 +33,7 @@ export async function command(h: Host, line: string) {
         '    待审批 ' +
         h.server.approvals.size,
       ...db.tickets.list().map((t) => {
-        const stage = ticketStage(t)
-        let status: string =
-          t.ended?.outcome ?? ('action' in stage ? stage.action : undefined) ?? stage.stage
-        if (h.busy.has(t.id)) {
-          status = t.ended ? '收尾中' : '执行中'
-        }
-        if (db.get('unsettled', t.id)) {
-          status = '待收尾 /settle'
-        }
-        return t.id.slice(0, 8) + '  ' + status.padEnd(12) + '  ' + t.title
+        return t.id.slice(0, 8) + '  ' + status(h, t).padEnd(12) + '  ' + t.title
       }),
     ].join('\n')
   }
@@ -62,6 +58,18 @@ export async function command(h: Host, line: string) {
   const t = h.get(id),
     w = db.get<Workspace>('tree', t.id)
   switch (cmd) {
+    case '/watch':
+      return dashboard(h, t)
+    case '/tree':
+      return tree(h, t)
+    case '/timeline':
+      return timeline(db, t)
+    case '/tokens':
+      return tokens(db, t)
+    case '/review': {
+      if (!w) throw Error('工作区未创建')
+      return review(w, db.get('head', t.id), parts[0] === '0' ? undefined : parts[0], parts[1])
+    }
     case '/show':
       return [
         t.title,

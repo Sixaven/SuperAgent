@@ -1,3 +1,4 @@
+import { observe } from './ui/activity.ts'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { execFile } from 'node:child_process'
@@ -44,9 +45,14 @@ export class Host {
     this.engine = build(db, allowed)
     this.server.on('event', (method, p) => {
       const item = p.item
-      if (!item) return
       for (const [id, a] of this.active) {
         if (a.thread !== p.threadId && !a.children.has(p.threadId)) continue
+        try {
+          observe(db, id, method, p)
+        } catch {
+          // Observability must not change execution or child cancellation.
+        }
+        if (!item) continue
         if (item.type === 'subAgentActivity') a.children.add(item.agentThreadId)
         if (item.type === 'collabAgentToolCall' && item.tool === 'spawnAgent')
           for (const child of item.receiverThreadIds) a.children.add(child)

@@ -18,6 +18,7 @@ import { stripVTControlCharacters } from 'node:util'
 import { Store } from './store.ts'
 import { Host } from './host.ts'
 import { Github, config } from './github.ts'
+import { Navigation } from './ui/navigation.ts'
 import { command, help } from './console.ts'
 import { git } from './workspace.ts'
 const script = fileURLToPath(import.meta.url)
@@ -172,19 +173,44 @@ async function ui() {
     output: process.stdout,
     prompt: '\x1b[36m› \x1b[0m',
   })
+  const nav = new Navigation()
+  let generation = 0
+  let refreshing = false
+  const ansi = process.stdout.isTTY && !process.env.NO_COLOR
+  function render(line: string, data: string) {
+    if (ansi && line.startsWith('/watch ')) process.stdout.write('\x1b[2J\x1b[H')
+    if (ansi && line.startsWith('/review ')) {
+      data = data
+        .split('\n')
+        .map((row) => {
+          if (row.startsWith('+')) return '\x1b[32m' + row + '\x1b[0m'
+          if (row.startsWith('-')) return '\x1b[31m' + row + '\x1b[0m'
+          if (row.startsWith('@@')) return '\x1b[36m' + row + '\x1b[0m'
+          return row
+        })
+        .join('\n')
+    }
+    console.log(data)
+  }
   let last = list,
     writing = false
   const timer = setInterval(async () => {
-    if (writing || !process.stdin.isTTY) return
+    if (writing || refreshing || nav.review || rl.line || !process.stdin.isTTY) return
+    const epoch = generation
+    refreshing = true
     try {
-      const data = await request('/list')
-      if (data !== last && !writing) {
+      const data = await request(nav.watch)
+      if (epoch === generation && data !== last && !writing && !rl.line && !nav.review) {
         last = data
-        console.log('\n' + data)
+        process.stdout.write('\n')
+        render(nav.watch, data)
         rl.prompt(true)
       }
-    } catch {
+    } catch (e) {
       clearInterval(timer)
+      console.error(safe(String(e)))
+    } finally {
+      refreshing = false
     }
   }, 3000)
   rl.on('close', () => clearInterval(timer))
@@ -194,7 +220,13 @@ async function ui() {
     if (q === '/quit') break
     writing = true
     try {
-      console.log(await request(q))
+      generation++
+      const action = nav.resolve(q)
+      const data = await request(action)
+      nav.accept(action, data)
+      if (action === nav.watch) last = data
+      render(action, data)
+      rl.setPrompt(nav.review ? '审查 › ' : '› ')
       if (q === '/shutdown') break
     } catch (e) {
       console.error(safe(String(e)))

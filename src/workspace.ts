@@ -11,7 +11,7 @@ export async function git(cwd: string, ...args: string[]) {
     maxBuffer: 4e6,
     env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
   })
-  return r.stdout.trim()
+  return args.includes('-z') ? r.stdout : r.stdout.trim()
 }
 export type Workspace = { id: string; path: string; branch: string; base: string; target: string }
 export async function prepare(

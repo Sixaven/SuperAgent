@@ -1,3 +1,4 @@
+import { tree, tokens } from './ui/activity.ts'
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, existsSync, mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -40,11 +41,19 @@ try {
   assert.equal(tickets.length, 2)
   assert.equal(new Set(tickets.map((t) => db.get('session', t.id))).size, 2)
   for (const t of tickets) {
-    const tree = db.get<Workspace>('tree', t.id)!
+    const agents = tree(h, t)
+    const usage = tokens(db, t)
+    console.log(agents + '\n' + usage)
+    assert.match(agents, /Worker .*tokens/)
+    assert.match(agents, /└─ Agent /)
+    const worktree = db.get<Workspace>('tree', t.id)!
     assert.equal(t.ended?.outcome, 'completed', t.assignments.at(-1)?.report?.summary)
-    assert.equal(readFileSync(join(tree.path, 'result.txt'), 'utf8').trim(), t.origin.triggerId)
-    assert.equal(await git(tree.path, 'diff', '--name-only', tree.base, 'HEAD'), 'result.txt')
-    assert.equal(await git(tree.path, 'rev-parse', 'HEAD'), db.get('head', t.id))
+    assert.equal(readFileSync(join(worktree.path, 'result.txt'), 'utf8').trim(), t.origin.triggerId)
+    assert.equal(
+      await git(worktree.path, 'diff', '--name-only', worktree.base, 'HEAD'),
+      'result.txt',
+    )
+    assert.equal(await git(worktree.path, 'rev-parse', 'HEAD'), db.get('head', t.id))
     console.log(t.origin.triggerId, t.id, t.ended.outcome)
   }
   assert.ok(!existsSync(join(repo, 'result.txt')))
