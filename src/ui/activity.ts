@@ -98,6 +98,8 @@ export function status(h: Host, t: Ticket) {
   if (h.db.get('unsettled', t.id)) return '待收尾 /settle'
   if (h.busy.has(t.id)) return t.ended ? '收尾中' : '执行中'
   const stage = ticketStage(t)
+  if (stage.stage === 'idle' && latestAssignment(t)?.report?.state === 'waiting')
+    return '等待事件 /status'
   const action = 'action' in stage ? stage.action : undefined
   const actions: Record<string, string> = {
     queued: '排队中',

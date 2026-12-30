@@ -7,6 +7,9 @@ export type Execution = {
   ref: string
   children: Set<string>
   stopping?: boolean
+  reported?: boolean
+  started?: boolean
+  statusOnly?: boolean
 }
 type Rpc = Pick<Server, 'call' | 'cancelApprovals'>
 

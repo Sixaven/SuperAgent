@@ -1,7 +1,7 @@
 import type { Host } from './host.ts'
 import { dashboard, tree, tokens, timeline, status } from './ui/activity.ts'
 import { review } from './ui/review.ts'
-import { latestAssignment } from './core/index.ts'
+import { latestAssignment, reasonText, type Decision } from './core/index.ts'
 import { local } from './engine.ts'
 import { git, merge, type Workspace } from './workspace.ts'
 import { randomUUID } from 'node:crypto'
@@ -11,6 +11,9 @@ export const help = [
   '  /timeline 编号 执行时间线               /tokens 编号 线程用量',
   '  /review 编号 [文件序号] 逐文件审查       n 下一项  p 上一项  q 返回',
   '  /show 编号 进度和日志                    /tell 编号 追加指令',
+  '  /problems 研判失败记录                   /reassess 决策号 重新研判',
+  '  /dismiss 决策号 隐藏研判失败记录',
+  '  /status 编号 请求等待中的执行者汇报',
   '  /settle 编号 重新核对并清理未收尾的终端',
   '  /stop 编号 取消任务                      /retry 编号 重试',
   '  /diff 编号 查看变更                      /merge 编号 提交哈希',
@@ -55,6 +58,47 @@ export async function command(h: Host, line: string) {
       .events()
       .map((e) => e.at + ' ' + e.message)
       .join('\n')
+  if (['/problems', '/reassess', '/dismiss'].includes(cmd)) {
+    const problems = db
+      .list<Decision>('decision')
+      .filter(
+        (d) =>
+          d.kind === 'unavailable' &&
+          !d.dismissed &&
+          !d.reason.some((reason) => reason.code === 'routed'),
+      )
+    if (cmd === '/problems')
+      return (
+        problems
+          .map((d) =>
+            [
+              d.id.slice(0, 8),
+              d.at,
+              reasonText(d.reason),
+              ...d.triggerIds.map((key) => db.triggers.get(key)?.text.slice(0, 100)),
+            ].join('  '),
+          )
+          .join('\n') || '没有待处理的研判失败'
+      )
+    const matches = problems.filter((d) => id && d.id.startsWith(id))
+    if (matches.length !== 1) throw Error('请输入唯一失败决策号')
+    const [problem] = matches
+    return db.atomic(() => {
+      if (cmd === '/reassess') {
+        for (const key of problem.triggerIds) {
+          const last = db.triggers.disposition(key)
+          if (
+            last?.decisionId !== problem.id ||
+            last.evalId !== problem.evalId ||
+            !h.engine.reevaluate(key)
+          )
+            throw Error('原消息已进入其他研判，请核对记录')
+        }
+      }
+      h.engine.dismiss(problem.id)
+      return cmd === '/reassess' ? '已重新排队研判' : '已隐藏该记录'
+    })
+  }
   const t = h.get(id),
     w = db.get<Workspace>('tree', t.id)
   switch (cmd) {
@@ -77,6 +121,7 @@ export async function command(h: Host, line: string) {
         w?.path,
         w?.branch,
         db.get('head', t.id),
+        t.delivery?.error,
         latestAssignment(t)?.report?.summary,
         ...db.events(t.id).map((e) => String(e.at).slice(11, 19) + ' ' + e.message),
       ]
@@ -87,13 +132,20 @@ export async function command(h: Host, line: string) {
       if (t.ended?.by === 'human') throw Error('工单已停止')
       if (!text.trim()) throw Error('请输入补充内容')
       const source = db.triggers.get(t.origin.triggerId)!
-      if (source.source === 'local')
-        h.engine.receive(local(text, randomUUID(), source.threads[0].id))
-      else if (text && !t.ended) h.engine.note(t.id, text)
-      else throw Error('无法追加')
+      if (source.source !== 'local' && t.ended) throw Error('无法追加')
+      // A shared PR or an earlier handback may have multiple subscribers.
+      // Route the operator's explicit command only to the named ticket.
+      db.atomic(() => {
+        const message = local(text, randomUUID())
+        h.engine.receive(message)
+        h.engine.attach(t.id, message.id)
+      })
       await h.steer(t.id)
       return '已登记补充要求'
     }
+    case '/status':
+      if (h.busy.has(t.id) || t.undelivered.length) return '已有待处理工作'
+      return h.engine.requestStatus(t.id) ? '已请求执行者汇报状态' : '仅等待事件的工单可请求汇报'
     case '/retry':
       if (h.busy.has(t.id)) throw Error('尚未收尾')
       h.engine.retryTicket(t.id)

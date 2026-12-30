@@ -152,7 +152,12 @@ export class Server extends EventEmitter {
   input(text: string) {
     return [{ type: 'text', text, text_elements: [] }]
   }
-  async run(threadId: string, text: string, started?: (id: string) => void) {
+  async run(
+    threadId: string,
+    text: string,
+    started?: (id: string) => void,
+    { signal, statusOnly }: { signal?: AbortSignal; statusOnly?: boolean } = {},
+  ) {
     let turnId: string | undefined
     const done = new EventEmitter()
     const finish = once(done, 'end')
@@ -165,15 +170,24 @@ export class Server extends EventEmitter {
       if (method === 'turn/completed' && (!turnId || p.turn.id === turnId)) done.emit('end', p.turn)
     }
     const lost = (e: Error) => done.emit('end', { status: 'failed', error: e })
+    const cancelled = () => lost(new Error('研判已过期'))
+    signal?.addEventListener('abort', cancelled, { once: true })
     this.on('event', onEvent)
     this.on('disconnect', lost)
     try {
-      const { turn } = await this.call('turn/start', { threadId, input: this.input(text) })
+      const { turn } = await this.call('turn/start', {
+        threadId,
+        input: this.input(text),
+        ...(statusOnly
+          ? { approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false } }
+          : {}),
+      })
       turnId = turn.id
       const [result] = await finish
       if (result.status === 'failed') throw Error(result.error?.message || 'Turn failed')
       return result.status as string
     } finally {
+      signal?.removeEventListener('abort', cancelled)
       this.off('event', onEvent)
       this.off('disconnect', lost)
     }
