@@ -1,0 +1,24 @@
+{
+  "name": "superagent-local",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "check": "tsc --noEmit",
+    "start": "node --experimental-transform-types src/main.ts",
+    "verify": "node --experimental-transform-types src/verify-upstream.ts",
+    "probe": "node --experimental-transform-types src/probe.ts && node --experimental-transform-types src/probe-child.ts",
+    "format": "prettier --write src/*.ts tests/adapters.spec.ts tests/local.spec.ts tests/runtime.spec.ts vitest.config.ts",
+    "format:check": "prettier --check src/*.ts tests/adapters.spec.ts tests/local.spec.ts tests/runtime.spec.ts vitest.config.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.17.0",
+    "prettier": "^3.6.0",
+    "typescript": "~5.9.3",
+    "vitest": "^3.2.6"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  }
+}

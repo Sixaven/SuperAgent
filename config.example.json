@@ -1,0 +1,18 @@
+{
+  "delivery": "github",
+  "github": {
+    "repository": "Sixaven/StudyAgent",
+    "account": "your-bot-login",
+    "allowed": [
+      "your-github-login"
+    ],
+    "pollSeconds": 60,
+    "observeIssues": false,
+    "observePulls": false,
+    "observeComments": false,
+    "observeCi": false,
+    "trackChecks": true,
+    "trackReviews": true,
+    "trackComments": true
+  }
+}
