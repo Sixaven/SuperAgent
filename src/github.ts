@@ -8,7 +8,8 @@ import {
   CommentSchema,
   IssueSchema,
 } from './sources/github-trigger.ts'
-import { git, type Workspace } from './workspace.ts'
+import { publish } from './publication.ts'
+import { type Workspace } from './workspace.ts'
 import type { Host } from './host.ts'
 import { key, type Trigger } from './core/index.ts'
 
@@ -89,41 +90,7 @@ export class Github {
     throw Error('分页过多，保留游标')
   }
   async publish(w: Workspace, summary: string) {
-    const check = () => {
-      const ticket = this.host.db.tickets.get(w.id)
-      if (!ticket || !this.host.engine.authorization.canPublish(ticket, this.cfg.repository))
-        throw Error('GitHub 发布授权失效')
-    }
-    check()
-    const origin = await git(w.path, 'remote', 'get-url', '--push', '--all', 'origin')
-    const repo = this.cfg.repository.toLowerCase()
-    if (
-      ![
-        'https://github.com/' + repo,
-        'git@github.com:' + repo,
-        'ssh://git@github.com/' + repo,
-      ].includes(origin.toLowerCase().replace(/\.git$/, ''))
-    )
-      throw Error('origin 与配置不符')
-    const [owner] = this.cfg.repository.split('/')
-    const [previous] = await this.api(
-      '/pulls?state=all&head=' + encodeURIComponent(owner + ':' + w.branch),
-    )
-    if (previous && (previous.state !== 'open' || previous.base.ref !== w.target))
-      throw Error('旧 PR 已关闭或目标不同，请人工核对')
-    check()
-    await git(w.path, 'push', 'origin', 'HEAD:refs/heads/' + w.branch)
-    check()
-    const pr =
-      previous ??
-      (await this.api('/pulls', {
-        title: this.host.get(w.id).title,
-        body: summary,
-        head: w.branch,
-        base: w.target,
-      }))
-    this.host.db.log(w.id, pr.html_url)
-    return String(pr.number)
+    return publish(this, w, summary)
   }
   ingest(t: Trigger) {
     if (!this.host.engine.authorization.accepts(t) || !t.text.trim()) return

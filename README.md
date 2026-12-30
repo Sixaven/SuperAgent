@@ -58,8 +58,11 @@ npm start
 
 [收件箱](src/inbox.ts) 复用原版 [notices.ts](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/app/notices.ts) 的 followupRelay、reportRelay 和原版 [执行器](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/executor/dsh.ts) 的人工输入判定。以下投递和唤醒由 Codex 适配层实现。
 
-- 人工追加、提问和结果通知与工单变更在同一 SQLite 事务中保存。主会话空闲时按批通过 `thread/inject_items` 追加到历史，不额外启动模型轮次。投递失败后保留通知，30 秒后重试，或在下一次研判中携带。只有成功的批次才确认。远端收到但本机未记下确认时可能重复投递。通知只作参考，不授权派工。
-- Worker 可用 `orchestrator_background` 启动一次只读调查，继续独立工作，然后报告 waiting 并结束当前轮次。该批结束且收尾成功后，结果通过原版 `Engine.note` 写回原工单，与待处理的人工补充一起在同一线程继续。运行中新增的输入优先尝试 `turn/steer`，失败或回执过晚时留给下一轮。后台调查中断后可用 `/tasks` 核对保留的记录。
+- 人工追加、提问和结果通知与工单变更在同一 SQLite 事务中保存。原版 [Effects](src/app/effects.ts) 按顺序发送主会话通知，同键更新保留队列位置，旧回执不能清除新内容。第一次失败后等待 2 秒，后续按倍数增加，最长 60 秒。连续失败 3 次后 `/health` 显示错误。`/inbox` 查看待送达消息。
+- [投递适配](src/delivery.ts) 对每份通知生成稳定 ID，随研判携带，或在主会话空闲时逐条调用 `thread/inject_items`，不唤醒模型。回执丢失后先查指定线程。当前 Codex 的原始注入项不出现在普通轮次历史中，因此只读检查 App Server 返回的、与该线程 ID 相符的 rollout 文件，按完整通知匹配。路径不可用或历史不完整时保留记录。切换主线程时允许向新目标补送。通知只作参考，不授权派工。
+- Worker 通过 `clientUserMessageId` 关联输入。新轮次以开始事件或启动响应为接收依据，活跃轮次的 steer 请求被受理后仍等待匹配的用户消息事件或历史记录。重启时，只有确认历史中没有相应启动输入且满足恢复条件，才重新排队。已经开始但执行结果未知的工作仍需人工核对。协议版本、历史裁剪和跨系统断电窗口会影响判断，不承诺端到端恰好一次。
+- [发件箱](src/outbox.ts) 复用原版的持久回执、去重和撤回方式。只启用本地日志交付，外部渠道回复记为 dropped，不会自动向 GitHub 发送评论。
+- Worker 可用 `orchestrator_background` 启动一次只读调查，继续独立工作，然后报告 waiting 并结束当前轮次。该批结束且收尾成功后，结果通过原版 `Engine.note` 写回原工单，与待处理的人工补充一起在同一线程继续。运行中新增的输入优先尝试 `turn/steer`，失败或回执过晚时先核对历史，再决定是否留给下一轮。后台调查中断后可用 `/tasks` 核对保留的记录。
 - [后台检查](src/settle.ts) 在 Worker 报告 waiting 或未给最终报告时检查 App Server 可见的终端和子线程。后台活动仍占用 Worker 名额。观察到的活动全部结束后合并唤醒，终端消失只表示不再运行，退出码需另行核对。最长观察 30 分钟，超限时尝试中断并清理，成功后进入等待，清理失败用 `/settle` 核对。与原版不同，这里也会中断超时的子线程。自建只读委派仍有十分钟的独立限制。
 - 例如 `/follow bbbb aaaa` 让工单 bbbb 接收 aaaa 后续的非进度报告。只转发状态及前 600 字符，不共享分支和写权限。相邻相同报告去重，禁止循环订阅。已结束或等待审查的接收方跳过转发，失败和受阻状态遵循原版自动输入暂缓规则。`/unfollow bbbb aaaa` 只取消未来转发。这是本项目额外提供的显式工单订阅，与原版讨论线程订阅独立。
 
@@ -97,6 +100,18 @@ npm start
 - 只有收件时已允许向同一仓库、同一机器人身份交付的请求，才可在当前配置仍授权时发布。升级前没有记录发布授权的工单及本地请求保留本地成果。远端查询后、推送后分别复核，若推送已经完成，撤权可以阻止后续建 PR，但不会删除分支。
 - Git、依赖准备与 App Server 子进程不继承宿主 Git 仓库定位变量、环境注入的 Git 配置项及常见 GitHub 令牌。仍需信任所在机器和目标项目，本机 Git 凭据不是进程隔离边界。
 
+### 发布中断与对账
+
+[发布记录](src/publication.ts) 保存执行编号、仓库、源分支、目标分支、完整提交哈希及 PR 编号。推送固定 SHA，建 PR 前先记意图。绑定 PR、恢复报告或安排待处理输入与结清记录在同一事务内完成。异常和重启时优先只读核对 GitHub。远端结果不明确时不自动重发推送或建 PR 请求。
+
+|终端命令|用途|
+|---|---|
+|`/publication 编号`|查看当前发布阶段与完整 SHA。pushing 为推送待确认，pushed 为已推送，creating 为建 PR 待确认，confirmed 为已取得回执，bound 为完成绑定|
+|`/reconcile 编号`|只读查询远端，匹配唯一的开放 PR、来源仓库、分支、目标和提交后恢复绑定。已绑定时返回本地回执|
+|`/resume-publish 编号 完整SHA`|显式继续已确认推送、尚未发起建 PR 的记录。复查工作区、当前授权和远端分支后可创建 PR。不会重复推送|
+
+若 creating 阶段查不到 PR，稍后再次对账。目标冲突、分支缺失或 PR 已关闭时需人工核查。未结清的发布会阻止 `/retry`，避免新执行覆盖原记录。提交前后尚未写入发布意图的中断仍需查看 worktree 与 Git 历史。
+
 ## 故障恢复和上下文交接
 
 [恢复调度](src/recovery.ts) 使用原版 [瞬时错误判定](src/transient.ts) 和 [RetryHealth](src/app/retry-health.ts)。原版的 RetryHealth 只跟踪额度重试，Codex 的账户复查、持久化排队和线程切换由本地适配层实现。
@@ -122,6 +137,8 @@ npm start
 
 `npm run verify` 校验上游文件，`npm run check` 检查类型，`npm run format:check` 检查自有代码，`npm test` 运行离线测试。只在需要真实模型验证时使用 `npm run probe`，它会创建真实会话并消耗额度。协议变化时可运行 `codex app-server generate-ts --experimental --out .local/protocol` 对照本机类型。
 
+`npm run probe:delivery` 在 .local 的临时 CODEX_HOME 中启动本机 App Server，注入一条测试通知，模拟丢失响应后重启并验证没有二次注入。探针不会启动模型轮次。
+
 另外五个可选实测会调用真实 Codex，消耗账号额度。测试材料保存在本仓库忽略的 .local 目录，均不触碰目标仓库。
 
 - `npm run probe:recovery` 在临时仓库为 Worker 首轮注入一次模拟 503，检查至少等待 15 秒后调用真实 Codex、写入交接并完成异步交付。
@@ -130,4 +147,4 @@ npm start
 - `npm run probe:parallel` 在临时 Git 仓库发起两张工单，验证真实轮次重叠、相同文件名内容互不干扰、提交与工单匹配。
 - `npm run probe:stop` 委派子 Agent 执行一个写入自身 PID 的定时进程，中断父会话，核对线程、终端列表和进程是否提前退出。
 
-上游 [DeepSeek SuperAgent 原型](https://github.com/deepseek-ai/dsh-superagent-prototype/tree/8c32a9dc5d72c033816c6a8110b37f40cf94fba4) 采用 [MIT 许可](LICENSE.deepseek)。[校验清单](UPSTREAM.sha256) 包括未修改的 src/core、src/admission.ts、src/policy.ts、src/limits.ts、src/app/retry-health.ts、GitHub 事件与文本工具、两套上游测试及许可证。保留原版源码风格。SQLite 适配、宿主、终端和 Codex 协议为本项目实现。
+上游 [DeepSeek SuperAgent 原型](https://github.com/deepseek-ai/dsh-superagent-prototype/tree/8c32a9dc5d72c033816c6a8110b37f40cf94fba4) 采用 [MIT 许可](LICENSE.deepseek)。[校验清单](UPSTREAM.sha256) 包括未修改的 src/core、src/admission.ts、src/policy.ts、src/limits.ts、src/app/retry-health.ts、src/app/effects.ts、src/infra/health.ts、GitHub 事件与文本工具、三套上游测试、异步夹具及许可证。保留原版源码风格。SQLite 适配、宿主、终端和 Codex 协议为本项目实现。

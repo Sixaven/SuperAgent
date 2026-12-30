@@ -7,8 +7,13 @@ import {
   type Trigger,
   type WorkerReport,
 } from './core/index.ts'
+import { key } from './core/index.ts'
 import { followupRelay, reportRelay, ticketCard, type Relay } from './relay.ts'
 import type { Store, Job } from './store.ts'
+
+// Upstream delivery.ts IDs with Codex string IDs instead of the DSH MessageId brand.
+export const messageId = (requestId: string) => 'dsh-superagent:' + requestId
+export const relayId = (r: Relay) => messageId(key('relay', r.id, r.text))
 
 // Original worker priority predicate from src/executor/dsh.ts (8c32a9d).
 const fromPerson = (input?: TicketInput): boolean =>
@@ -40,7 +45,13 @@ export class InboxEngine extends Engine {
     super(options)
   }
   private enqueue(relay: Relay) {
+    if (
+      this.db.get('sent', relayId(relay)) ||
+      this.db.get<Relay>('inbox', relay.id)?.text === relay.text
+    )
+      return
     this.db.set('inbox', relay.id, relay)
+    this.db.effects.enqueue('relay', relay.id, { text: relay.text })
   }
   private followup(id: string) {
     const t = this.db.triggers.get(id)

@@ -132,7 +132,11 @@ test('recheck after remote lookup prevents a push after revocation', async () =>
     h = host(opts),
     id = accept(h)
   const hub = new Github(h, opts.github!, 'fixture')
-  const git = vi.spyOn(ws, 'git').mockResolvedValue('https://github.com/demo/repo.git')
+  const git = vi
+    .spyOn(ws, 'git')
+    .mockImplementation(async (_, op) =>
+      op === 'rev-parse' ? 'a'.repeat(40) : 'https://github.com/demo/repo.git',
+    )
   vi.spyOn(hub, 'api').mockImplementation(async () => {
     h.engine.authorization.update(settings([], 'github'))
     return []
@@ -229,6 +233,7 @@ test('revocation after push prevents PR creation', async () => {
     id = accept(h)
   const hub = new Github(h, opts.github!, 'fixture')
   vi.spyOn(ws, 'git').mockImplementation(async (_, op) => {
+    if (op === 'rev-parse') return 'a'.repeat(40)
     if (op === 'push') h.engine.authorization.update(settings([], 'github'))
     return 'https://github.com/demo/repo.git'
   })

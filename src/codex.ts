@@ -159,14 +159,18 @@ export class Server extends EventEmitter {
     threadId: string,
     text: string,
     started?: (id: string) => void,
-    { signal, statusOnly }: { signal?: AbortSignal; statusOnly?: boolean } = {},
+    {
+      signal,
+      statusOnly,
+      clientUserMessageId,
+    }: { signal?: AbortSignal; statusOnly?: boolean; clientUserMessageId?: string } = {},
   ) {
     let turnId: string | undefined
     const done = new EventEmitter()
     const finish = once(done, 'end')
     const onEvent = (method: string, p: any) => {
       if (p.threadId !== threadId) return
-      if (method === 'turn/started') {
+      if (method === 'turn/started' && !turnId) {
         turnId = p.turn.id
         started?.(turnId!)
       }
@@ -181,11 +185,16 @@ export class Server extends EventEmitter {
       const { turn } = await this.call('turn/start', {
         threadId,
         input: this.input(text),
+        clientUserMessageId,
         ...(statusOnly
           ? { approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false } }
           : {}),
       })
-      turnId = turn.id
+      // Either the notification or the RPC response may arrive first.
+      if (!turnId) {
+        turnId = turn.id
+        started?.(turn.id)
+      }
       const [result] = await finish
       if (result.status === 'failed') {
         if (result.error instanceof Error) throw result.error

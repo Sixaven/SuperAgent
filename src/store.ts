@@ -1,3 +1,5 @@
+import { Effects } from './app/effects.ts'
+import { HealthBoard } from './infra/health.ts'
 import { DatabaseSync } from 'node:sqlite'
 import {
   latestAssignment,
@@ -16,6 +18,19 @@ export type Job = {
   ref: string
 }
 export class Store implements Repositories {
+  board = new HealthBoard()
+  private attached = false
+  resetEffects() {
+    // A new host may take over the same store during an in-process restart.
+    if (!this.attached) {
+      this.attached = true
+      return
+    }
+    void this.effects.drain()
+    this.board = new HealthBoard()
+    this.effects = new Effects(this, this.board)
+  }
+  effects: Effects
   db: DatabaseSync
   depth = 0
   constructor(path: string) {
@@ -23,8 +38,22 @@ export class Store implements Repositories {
     this.db.exec(
       'pragma journal_mode=WAL; pragma busy_timeout=3000; create table if not exists records (bucket text, id text, body text not null, primary key(bucket,id)); create table if not exists events (at text, ticket text, message text)',
     )
+    // DeepSeek src/app/store.ts effect schema, shared with the unmodified dispatcher.
+    this.db.exec(
+      "CREATE TABLE IF NOT EXISTS effect (kind TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, seq INTEGER NOT NULL,\n              generation INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', due INTEGER NOT NULL,\n              since TEXT NOT NULL, PRIMARY KEY (kind, key)); CREATE INDEX IF NOT EXISTS effect_due ON effect(kind, due, seq);",
+    )
+    this.effects = new Effects(this, this.board)
+  }
+  afterCommit(action: () => void) {
+    if (this.depth) this.callbacks.push(action)
+    else action()
+  }
+  private callbacks: (() => void)[] = []
+  close() {
+    this.db.close()
   }
   atomic<T>(work: () => T): T {
+    const offset = this.callbacks.length
     const name = 'unit' + this.depth
     this.db.exec('SAVEPOINT ' + name)
     this.depth++
@@ -34,10 +63,12 @@ export class Store implements Repositories {
       this.db.exec('RELEASE ' + name)
       return result
     } catch (e) {
+      this.callbacks.length = offset
       this.db.exec('ROLLBACK TO ' + name + '; RELEASE ' + name)
       throw e
     } finally {
       this.depth--
+      if (!this.depth) for (const fn of this.callbacks.splice(0)) fn()
     }
   }
   get<T>(bucket: string, id: string): T | undefined {

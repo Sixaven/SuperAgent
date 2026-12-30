@@ -1,0 +1,180 @@
+import { test, expect, vi, afterEach } from 'vitest'
+import { EventEmitter } from 'node:events'
+import { Host } from '../src/host.ts'
+import { Store, type Job } from '../src/store.ts'
+import { local } from '../src/engine.ts'
+import { Github, config } from '../src/github.ts'
+import { command } from '../src/console.ts'
+import { reconcile, type Publication } from '../src/publication.ts'
+import * as ws from '../src/workspace.ts'
+const sha = 'a'.repeat(40)
+const stores: Store[] = []
+afterEach(() => {
+  vi.restoreAllMocks()
+  for (const db of stores.splice(0)) db.close()
+})
+function setup() {
+  const db = new Store(':memory:')
+  stores.push(db)
+  const cfg = config.parse({
+    delivery: 'github',
+    github: { repository: 'owner/repo', account: 'bot' },
+  })
+  const h = new Host(
+    db,
+    'repo',
+    'home',
+    cfg,
+    Object.assign(new EventEmitter(), { init: async () => {} }) as any,
+  )
+  const hub = new Github(h, cfg.github!, 'test')
+  h.reconcile = (p) => reconcile(hub, p)
+  h.publish = hub.publish.bind(hub)
+  h.engine.receive(local('work', 'one'))
+  const id = h.engine.decide('one', {
+    kind: 'accept',
+    title: 'task',
+    scope: 'task',
+    reason: 'direct',
+  }).ticketId!
+  const [j] = db.list<Job>('queue')
+  db.remove('queue', j.key)
+  h.engine.assignmentStarted(id, j.ref)
+  db.set('inflight', j.key, { ...j, phase: 'publishing' })
+  const w = { id, path: 'dir', target: 'main', branch: 'superagent/' + id, base: 'base' }
+  db.set('tree', id, w)
+  db.set('head', id, sha)
+  const pr = {
+    state: 'open',
+    head: { ref: w.branch, repo: { full_name: 'owner/repo' }, sha },
+    base: { ref: 'main' },
+    number: 9,
+  }
+  const api = vi.spyOn(hub, 'api')
+  const git = vi
+    .spyOn(ws, 'git')
+    .mockImplementation(async (_, op) =>
+      op === 'rev-parse' ? sha : 'https://github.com/owner/repo.git',
+    )
+  const receipt = () => db.get<Publication>('publication', id)!
+  return { h, hub, db, id, api, git, w, pr, receipt }
+}
+test.each([true, false])(
+  'restart binds matching remote after POST, lost response=%s',
+  async (lost) => {
+    const { h, hub, id, api, git, w, pr, receipt, db } = setup()
+    api.mockResolvedValueOnce([])
+    if (lost) api.mockRejectedValueOnce(Error('network'))
+    else api.mockResolvedValueOnce(pr)
+    if (lost) await expect(hub.publish(w, 'result')).rejects.toThrow('network')
+    else await hub.publish(w, 'result')
+    expect(receipt().phase).toBe(lost ? 'creating' : 'confirmed')
+    api.mockResolvedValue([pr])
+    await h.init()
+    await h.init()
+    expect(db.list('inflight')).toEqual([])
+    expect(receipt().phase).toBe('bound')
+    expect(h.get(id).follows).toEqual([{ thread: 'github:9', own: true }])
+    expect(h.get(id).assignments[0].report?.state).toBe('ready')
+    expect(api.mock.calls.filter(([_, body]) => body)).toHaveLength(1)
+    expect(git.mock.calls.filter(([, op]) => op === 'push')).toEqual([
+      ['dir', 'push', 'origin', sha + ':refs/heads/' + w.branch],
+    ])
+    expect(await command(h, '/reconcile ' + id)).toContain('#9')
+  },
+)
+test('a missing PR after POST never automatically posts or pushes again', async () => {
+  const { h, hub, id, api, git, w, receipt } = setup()
+  api.mockResolvedValueOnce([]).mockRejectedValueOnce(Error('timeout')).mockResolvedValue([])
+  await expect(hub.publish(w, 'task')).rejects.toThrow()
+  await h.init()
+  expect(h.get(id).attention).toBeTruthy()
+  await expect(hub.publish(w, 'task')).rejects.toThrow(/重复/)
+  await expect(command(h, '/retry ' + id)).rejects.toThrow(/核对/)
+  expect(receipt().phase).toBe('creating')
+  expect(api.mock.calls.filter(([_, body]) => body)).toHaveLength(1)
+  expect(git.mock.calls.filter(([, op]) => op === 'push')).toHaveLength(1)
+})
+test('lost push response is verified by branch SHA without a blind write', async () => {
+  const { h, hub, id, api, git, w, pr, receipt } = setup()
+  api
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce({ ref: 'refs/heads/' + w.branch, object: { sha } })
+  git.mockImplementation(async (_, op) => {
+    if (op === 'push') throw Error('lost push')
+    return op === 'rev-parse' ? sha : 'https://github.com/owner/repo.git'
+  })
+  await expect(hub.publish(w, 'work')).rejects.toThrow('lost push')
+  expect(receipt().phase).toBe('pushing')
+  await h.init()
+  expect(receipt().phase).toBe('pushed')
+  expect(api.mock.calls.every(([, body]) => !body)).toBe(true)
+  api.mockResolvedValue([pr])
+  await command(h, '/reconcile ' + id)
+  expect(receipt().phase).toBe('bound')
+  expect(git.mock.calls.filter(([, op]) => op === 'push')).toHaveLength(1)
+})
+test.each(['sha', 'repo', 'target', 'closed', 'duplicate', 'revoked'])(
+  'refuses unsafe recovery: %s',
+  async (mode) => {
+    const { h, hub, id, api, w, pr, receipt } = setup()
+    api.mockResolvedValueOnce([]).mockResolvedValueOnce(pr)
+    await hub.publish(w, 'result')
+    if (mode === 'sha') pr.head.sha = 'b'.repeat(40)
+    if (mode === 'repo') pr.head.repo.full_name = 'foreign/repo'
+    if (mode === 'target') pr.base.ref = 'release'
+    if (mode === 'closed') pr.state = 'closed'
+    if (mode === 'revoked') h.engine.authorization.update({ delivery: 'local' })
+    api.mockResolvedValue(mode === 'duplicate' ? [pr, pr] : [pr])
+    await expect(command(h, '/reconcile ' + id)).rejects.toThrow()
+    expect(receipt().phase).toBe('confirmed')
+    expect(h.get(id).follows).toBeUndefined()
+  },
+)
+
+test('explicit resume verifies a pushed branch before POST and never pushes twice', async () => {
+  const { h, hub, id, api, git, w, pr, receipt } = setup()
+  api
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce({ ref: 'refs/heads/' + w.branch, object: { sha } })
+  git.mockImplementation(async (_, op) => {
+    if (op === 'push') throw Error('lost push')
+    return op === 'rev-parse' ? sha : 'https://github.com/owner/repo.git'
+  })
+  await expect(hub.publish(w, 'work')).rejects.toThrow('lost push')
+  await h.init()
+  await expect(command(h, '/resume-publish ' + id + ' bad')).rejects.toThrow()
+  vi.spyOn(ws, 'prepare').mockResolvedValue(w)
+  api
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce({ ref: 'refs/heads/' + w.branch, object: { sha } })
+    .mockResolvedValueOnce(pr)
+  await expect(command(h, '/resume-publish ' + id + ' ' + sha)).resolves.toContain('#9')
+  expect(receipt().phase).toBe('bound')
+  expect(api.mock.calls.filter(([, body]) => body)).toHaveLength(1)
+  expect(git.mock.calls.filter(([, op]) => op === 'push')).toHaveLength(1)
+})
+test('a temporarily invisible PR is reconciled on later startup without inflight rows', async () => {
+  const { h, hub, id, api, w, pr, receipt } = setup()
+  api
+    .mockResolvedValueOnce([])
+    .mockRejectedValueOnce(Error('timeout'))
+    .mockResolvedValueOnce([])
+    .mockResolvedValue([pr])
+  await expect(hub.publish(w, 'work')).rejects.toThrow()
+  await h.init()
+  expect(h.get(id).attention).toBeTruthy()
+  await h.init()
+  expect(receipt().phase).toBe('bound')
+  expect(api.mock.calls.filter(([, body]) => body)).toHaveLength(1)
+})
+test('a newer recorded head cannot be replaced by an older receipt', async () => {
+  const { h, hub, id, api, w, pr, receipt, db } = setup()
+  api.mockResolvedValueOnce([]).mockResolvedValueOnce(pr)
+  await hub.publish(w, 'work')
+  db.set('head', id, 'b'.repeat(40))
+  await expect(command(h, '/reconcile ' + id)).rejects.toThrow(/已改变/)
+  expect(receipt().phase).toBe('confirmed')
+})

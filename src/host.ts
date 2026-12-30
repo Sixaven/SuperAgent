@@ -1,8 +1,10 @@
+import { bind, type Publication } from './publication.ts'
 import { childEnvironment } from './infra/environment.ts'
 import { Recovery, retryAt } from './recovery.ts'
 import { handoff, checkpoint, continuation } from './handoff.ts'
 import { RoutingContext, note, follow, related, read } from './context.ts'
-import { mail, acknowledge, envelope, priority } from './inbox.ts'
+import { AgentDelivery } from './delivery.ts'
+import { mail, acknowledge, envelope, priority, relayId } from './inbox.ts'
 import { Delegation, delegate, background, type Finding } from './delegate.ts'
 import { observe } from './ui/activity.ts'
 import { randomUUID } from 'node:crypto'
@@ -44,12 +46,14 @@ const report = tool(
 )
 export class Host {
   engine
+  delivery: AgentDelivery
   recovery: Recovery
   busy = new Set<string>()
   active = new Map<string, Active>()
   threads = new Map<string, string>()
   closing = false
   reload?: () => void
+  reconcile?: (p: Publication) => Promise<void>
   publish?: (w: Workspace, summary: string) => Promise<string>
   constructor(
     public db: Store,
@@ -60,6 +64,7 @@ export class Host {
   ) {
     this.engine = build(db, options)
     this.recovery = new Recovery(db)
+    this.delivery = new AgentDelivery(this)
     this.server.on('event', (method, p) => {
       try {
         this.recovery.observe(method, p)
@@ -67,6 +72,8 @@ export class Host {
         // Telemetry must never abort an active turn.
       }
       const item = p.item
+      if (method === 'item/completed' && item?.type === 'userMessage' && item.clientId)
+        this.delivery.confirm(p.threadId, item.clientId, true)
       for (const [id, a] of this.active) {
         if (a.thread !== p.threadId && !a.children.has(p.threadId)) continue
         try {
@@ -100,9 +107,73 @@ export class Host {
     })
     this.server.on('approval', (m) => db.log('', '未授权操作已拒绝 ' + m))
   }
+  async resumePublication(id: string, sha: string) {
+    const p = this.db.get<Publication>('publication', id)
+    const w = this.db.get<Workspace>('tree', id)
+    if (!p || p.phase !== 'pushed' || p.head !== sha || !w || !this.publish)
+      throw Error('只可继续已核实推送且尚未请求建 PR 的提交')
+    await prepare(this.repo, this.home, id, w)
+    await this.publish(w, p.summary)
+    const receipt = this.db.get<Publication>('publication', id)
+    if (!receipt || receipt.head !== p.head || receipt.ref !== p.ref) throw Error('发布记录已改变')
+    bind(this, receipt)
+    return '已核对 PR #' + receipt.pr + ' ' + receipt.head
+  }
+  async recoverPublication(id: string) {
+    const p = this.db.get<Publication>('publication', id)
+    if (!p || !this.reconcile) throw Error('没有可对账的发布或未配置 GitHub')
+    if (p.phase !== 'bound') await this.reconcile(p)
+    return '已核对 PR #' + p.pr + ' ' + p.head
+  }
   async init() {
     await this.server.init()
-    for (const job of this.db.list<Job>('inflight')) {
+    const interrupted = this.db.list<Job>('inflight')
+    // A previous recovery may have hit a network outage and already settled the job as blocked.
+    for (const p of this.db.list<Publication>('publication')) {
+      if (!this.reconcile || p.phase === 'bound' || interrupted.some((j) => j.id === p.id)) continue
+      const ticket = this.db.tickets.get(p.id)
+      if (!ticket || ticket.ended || latestAssignment(ticket)?.id !== p.ref) continue
+      try {
+        await this.recoverPublication(p.id)
+      } catch (error) {
+        this.db.log(p.id, '发布仍待核对 ' + String(error))
+      }
+    }
+    for (const job of interrupted) {
+      const p = this.db.get<Publication>('publication', job.id)
+      if (
+        job.phase === 'publishing' &&
+        p?.ref === job.ref &&
+        p.phase !== 'bound' &&
+        this.current(job)
+      ) {
+        try {
+          await this.recoverPublication(job.id)
+          this.db.remove('inflight', job.key)
+          continue
+        } catch (e) {
+          this.db.log(job.id, '发布待核对 ' + String(e))
+        }
+      }
+      if (job.phase === 'executing' && this.current(job)) {
+        try {
+          const replay = await this.delivery.reconcile(job.id, job.ref)
+          if (
+            replay &&
+            this.current(job)?.undelivered.length &&
+            !this.db.get('unsettled', job.id)
+          ) {
+            this.db.atomic(() => {
+              this.db.queue('delivery', job.id, job.ref)
+              this.db.remove('inflight', job.key)
+              this.db.log(job.id, '线程历史无该输入，恢复待投递轮次')
+            })
+            continue
+          }
+        } catch (e) {
+          this.db.log(job.id, '输入回执待核对 ' + String(e))
+        }
+      }
       this.db.atomic(() => {
         this.db.remove('inflight', job.key)
         if (job.kind === 'assessment') {
@@ -179,31 +250,6 @@ export class Host {
     return thread
   }
   assessing?: { job: Job; thread: string; turn: string; cancel: AbortController }
-  private retryMailAt = 0
-  private async flushMail() {
-    const batch = mail(this.db)
-    if (!batch.length) return
-    this.busy.add('main')
-    try {
-      const threadId = await this.session('main', this.repo, false)
-      await this.server.call('thread/inject_items', {
-        threadId,
-        items: [
-          {
-            type: 'message',
-            role: 'user',
-            content: [{ type: 'input_text', text: envelope(batch) }],
-          },
-        ],
-      })
-      acknowledge(this.db, batch)
-    } catch (error) {
-      this.retryMailAt = Date.now() + 30000
-      this.db.log('', '通知保留，稍后重试 ' + String(error))
-    } finally {
-      this.busy.delete('main')
-    }
-  }
   tick() {
     if (this.closing) return
     this.engine.evaluateDue()
@@ -268,8 +314,22 @@ export class Host {
       })
       void this.execute(job)
         .then(() => this.db.remove('retry', job.ref))
-        .catch((e) => {
+        .catch(async (e) => {
           this.db.log(job.id, String(e))
+          const p = this.db.get<Publication>('publication', job.id)
+          if (
+            job.phase === 'publishing' &&
+            p?.ref === job.ref &&
+            p.phase !== 'bound' &&
+            this.current(job)
+          ) {
+            try {
+              await this.recoverPublication(job.id)
+              return
+            } catch (error) {
+              this.db.log(job.id, '发布待核对 ' + String(error))
+            }
+          }
           const assessment = job.kind === 'assessment'
           const live = assessment
             ? this.engine.candidate(job.id)?.evalId === job.ref
@@ -312,8 +372,7 @@ export class Host {
           this.db.remove('inflight', job.key)
         })
     }
-    if (!this.busy.has('main') && this.db.get('session', 'main') && Date.now() >= this.retryMailAt)
-      void this.flushMail()
+    this.db.effects.start()
   }
   current(j: Job) {
     const t = this.db.tickets.get(j.id)
@@ -337,7 +396,11 @@ export class Host {
     const thread = await this.session('main', this.repo, false)
     if (this.engine.candidate(j.id)?.evalId !== j.ref) return
     const context = new RoutingContext(this.db)
-    const batch = mail(this.db)
+    // Do not let a fresh assessment bypass a notice whose receipt is still unknown.
+    const queued = mail(this.db)
+    const pending = queued.findIndex((r) => this.db.get('sending', relayId(r)))
+    const batch = pending < 0 ? queued : queued.slice(0, pending)
+    const clientUserMessageId = this.delivery.prepareBatch(thread, j.ref, batch)
     let decided = false
     let turnId = ''
     this.server.handlers.set(thread, async (name, d, turn) => {
@@ -402,13 +465,19 @@ export class Host {
           }),
         (turn) => {
           turnId = turn
-          this.engine.candidateDelivered(j.ref)
+          this.db.atomic(() => {
+            this.engine.candidateDelivered(j.ref)
+            acknowledge(this.db, batch)
+            for (const r of batch) {
+              this.db.set('sent', relayId(r), thread)
+              this.db.remove('sending', relayId(r))
+            }
+          })
           this.assessing = { job: j, thread, turn, cancel }
         },
-        { signal: cancel.signal },
+        { signal: cancel.signal, clientUserMessageId },
       )
       if (!decided) throw Error('主会话没有提交决策')
-      acknowledge(this.db, batch)
     } finally {
       this.assessing = undefined
       this.server.handlers.delete(thread)
@@ -443,11 +512,20 @@ export class Host {
     if (!a?.turn || a.statusOnly || a.reported || a.stopping || this.steering.has(id)) return
     const t = this.get(id)
     const ids = t.undelivered
-    if (!ids.length || t.ended || latestAssignment(t)?.id !== a.ref || a.steerFailed) return
+    if (
+      !ids.length ||
+      t.ended ||
+      latestAssignment(t)?.id !== a.ref ||
+      a.steerFailed ||
+      this.delivery.pending(id, a.ref)
+    )
+      return
     const expected = a.turn
     const data = this.inputs(t, ids)
+    const clientUserMessageId = this.delivery.begin(id, a.ref, a.thread, ids, 'steer')
     const request = this.server
       .call('turn/steer', {
+        clientUserMessageId,
         threadId: a.thread,
         expectedTurnId: a.turn,
         input: this.server.input(
@@ -458,9 +536,8 @@ export class Host {
         if (a.turn !== expected || a.stopping || latestAssignment(this.get(id))?.id !== a.ref)
           return
         this.db.atomic(() => {
-          this.engine.inputsDelivered(id, a.ref, ids)
-          this.engine.inputsRead(id, ids)
-          this.db.log(id, '追加要求已送达')
+          this.delivery.confirm(a.thread, clientUserMessageId, false)
+          this.db.log(id, '追加请求已受理，等待线程确认')
         })
       })
       .catch((e) => {
@@ -534,6 +611,7 @@ export class Host {
     if (!this.current(j)) return
     this.phase(j, 'opening')
     const thread = await this.session(id, w.path, true)
+    await this.delivery.reconcile(id, ref)
     t = this.current(j)
     if (!t) return
     const ids = t.undelivered
@@ -665,23 +743,25 @@ export class Host {
         })
     try {
       this.phase(j, 'executing')
+      const clientUserMessageId = ids.length
+        ? this.delivery.begin(id, ref, thread, ids, 'start')
+        : undefined
       const status = await this.server.run(
         thread,
         prompt,
         (turn) => {
           active.started = true
           active.turn = turn
-          this.db.set('turn', id, { turn, thread, ref })
           if (!this.current(j)) {
             void this.interrupt(active).catch((e) => this.db.log(id, String(e)))
             return
           }
           this.db.atomic(() => {
-            this.engine.inputsDelivered(id, ref, ids)
-            this.engine.inputsRead(id, ids)
+            this.db.set('turn', id, { turn, thread, ref })
+            if (clientUserMessageId) this.delivery.confirm(thread, clientUserMessageId, true)
           })
         },
-        { statusOnly },
+        { statusOnly, clientUserMessageId },
       )
       this.phase(j, 'settling')
       if (status !== 'completed') throw Error(status)
@@ -710,6 +790,8 @@ export class Host {
         throw error
       }
     }
+    if (!this.current(j)) return
+    await this.delivery.reconcile(id, ref)
     if (!this.current(j)) return
     if (active.timedOut) {
       this.engine.report(id, {
@@ -771,7 +853,12 @@ export class Host {
       ) {
         const pr = await this.publish(w, final.summary)
         if (!this.current(j)) return
-        this.engine.bindThread(id, { source: 'github', id: pr }, true)
+        const receipt = this.db.get<Publication>('publication', id)
+        if (receipt?.ref === ref && receipt.pr === pr) {
+          bind(this, receipt)
+          return
+        }
+        throw Error('未收到可核验的 GitHub 发布回执')
       }
     }
     if (this.current(j)?.undelivered.length) {

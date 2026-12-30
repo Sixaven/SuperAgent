@@ -1,0 +1,221 @@
+// Adapted from DeepSeek tests/delivery.spec.ts and tests/outbox.spec.ts.
+import { test, expect, vi, afterEach } from 'vitest'
+import { EventEmitter } from 'node:events'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Host } from '../src/host.ts'
+import { Store, type Job } from '../src/store.ts'
+import { local } from '../src/engine.ts'
+import { mail } from '../src/inbox.ts'
+import { Outbox } from '../src/outbox.ts'
+import { Server } from '../src/codex.ts'
+import { holds } from '../src/delivery.ts'
+const thread = '12345678-1111-2222-3333-444444444444'
+const dirs: string[] = []
+const stores = new Set<Store>()
+afterEach(async () => {
+  for (const db of stores) {
+    await db.effects.drain()
+    db.close()
+  }
+  stores.clear()
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+function fixture(file = ':memory:') {
+  const db = new Store(file)
+  stores.add(db)
+  const server = Object.assign(new EventEmitter(), {
+    call: vi.fn(),
+    input: Server.prototype.input,
+    handlers: new Map(),
+    init: async () => {},
+  })
+  const h = new Host(db, 'repo', 'dir', undefined, server as any)
+  db.set('session', 'main', thread)
+  h.threads.set('main', thread)
+  return { db, h, server }
+}
+function accepted(h: Host) {
+  h.engine.receive(local('goal', 'original'))
+  const id = h.engine.decide('original', {
+    kind: 'accept',
+    scope: 'a',
+    title: 'a',
+    reason: 'a',
+  }).ticketId!
+  const [j] = h.db.list<Job>('queue')
+  h.db.remove('queue', j.key)
+  h.engine.assignmentStarted(id, j.ref)
+  return j
+}
+test.each([true, false])(
+  'lost injection response across actual SQLite reopen, persisted=%s',
+  async (seen) => {
+    const dir = mkdtempSync(join(tmpdir(), 'delivery-'))
+    dirs.push(dir)
+    const file = join(dir, 'db.sqlite')
+    const path = join(dir, 'rollout-' + thread + '.jsonl')
+    const { db, h, server } = fixture(file)
+    const job = accepted(h)
+    h.engine.report(job.id, { state: 'waiting', summary: 'notice' })
+    server.call.mockImplementation(async (_, args) => {
+      writeFileSync(
+        path,
+        seen ? JSON.stringify({ type: 'response_item', payload: args.items[0] }) + '\n' : '',
+      )
+      throw Error('disconnected')
+    })
+    h.tick()
+    await db.effects.idle()
+    expect(mail(db)).toHaveLength(1)
+    expect(db.effects.pending('relay')).toBe(true)
+    const first = server.call.mock.calls[0][1].items[0]
+    await db.effects.drain()
+    db.close()
+    stores.delete(db)
+    const next = fixture(file)
+    next.server.call.mockImplementation(async (method) =>
+      method === 'thread/read' ? { thread: { id: thread, path, turns: [] } } : {},
+    )
+    next.db.db.exec('UPDATE effect SET due=0')
+    next.h.tick()
+    await next.db.effects.idle()
+    const calls = next.server.call.mock.calls.filter(([m]) => m === 'thread/inject_items')
+    expect(calls).toHaveLength(seen ? 0 : 1)
+    if (!seen) expect(calls[0][1].items[0]).toEqual(first)
+    expect(mail(next.db)).toHaveLength(0)
+    expect(next.db.list('sent')).toEqual([thread])
+  },
+)
+test('history failures do not poison retries or acknowledge a different thread', async () => {
+  const { h, server } = fixture()
+  server.call
+    .mockRejectedValueOnce(Error('offline'))
+    .mockResolvedValueOnce({ thread: { id: 'wrong', turns: [] } })
+    .mockResolvedValueOnce({
+      thread: { id: thread, turns: [{ items: [{ type: 'userMessage', clientId: 'x' }] }] },
+    })
+  await expect(holds(h.server, thread, 'x')).rejects.toThrow()
+  await expect(holds(h.server, thread, 'x')).rejects.toThrow()
+  expect(await holds(h.server, thread, 'x')).toBe(true)
+})
+test('steer RPC only accepts, a matching live message claims exactly its snapshot', async () => {
+  const { h, server } = fixture()
+  const { id, ref } = accepted(h)
+  h.active.set(id, { thread, ref, turn: 't', children: new Set() })
+  h.engine.note(id, 'first')
+  server.call.mockResolvedValue({})
+  await h.steer(id)
+  const clientId = server.call.mock.calls[0][1].clientUserMessageId
+  expect(clientId).toMatch(/^dsh-superagent:/)
+  expect(h.get(id).undelivered).toHaveLength(1)
+  h.engine.note(id, 'second')
+  await h.steer(id)
+  expect(server.call).toHaveBeenCalledTimes(1)
+  const item = { type: 'userMessage', clientId }
+  server.emit('event', 'item/completed', { threadId: 'other', item })
+  expect(h.get(id).undelivered).toHaveLength(2)
+  for (let i = 0; i < 2; i++) server.emit('event', 'item/completed', { threadId: thread, item })
+  expect(h.get(id).undelivered).toEqual([h.get(id).inputs.at(-1)!.id])
+})
+test.each([true, false])(
+  'disconnected Worker checks history before retrying pending input, seen=%s',
+  async (seen) => {
+    const { db, h, server } = fixture()
+    const { id, ref } = accepted(h)
+    h.engine.note(id, 'continue')
+    const ids = h.get(id).undelivered
+    const clientId = h.delivery.begin(id, ref, thread, ids, 'start')
+    const j = db.list<Job>('queue')[0]
+    db.remove('queue', j.key)
+    db.set('inflight', j.key, { ...j, phase: 'executing' })
+    server.call.mockResolvedValue({
+      thread: { id: thread, turns: [{ items: seen ? [{ type: 'userMessage', clientId }] : [] }] },
+    })
+    await h.init()
+    expect(db.list('inflight')).toEqual([])
+    expect(db.list('queue')).toHaveLength(seen ? 0 : 1)
+    expect(h.get(id).undelivered).toEqual(seen ? [] : ids)
+    if (seen) expect(h.get(id).attention).toBeTruthy()
+  },
+)
+test('a reply receipt retains the first payload, rolls back, withdraws and cannot claim external delivery', async () => {
+  const db = new Store(':memory:')
+  stores.add(db)
+  const out = new Outbox(db)
+  const m = {
+    id: 'a',
+    channel: { source: 'local', thread: 't', address: {} },
+    kind: 'reply' as const,
+    text: 'first',
+  }
+  expect(() =>
+    db.atomic(() => {
+      out.send(m)
+      throw Error('rollback')
+    }),
+  ).toThrow()
+  expect(out.status('a')).toBeUndefined()
+  out.send(m)
+  out.send({ ...m, text: 'second' })
+  out.send({ ...m, id: 'b' })
+  out.withdraw('b')
+  out.send({ ...m, id: 'external', channel: { ...m.channel, source: 'github' } })
+  expect(out.status('a')).toBe('pending')
+  db.effects.start()
+  await db.effects.idle()
+  expect(out.status('a')).toBe('sent')
+  expect(out.status('b')).toBeUndefined()
+  expect(out.status('external')).toBe('dropped')
+  expect(db.events().map((r) => r.message)).toContain('first')
+  expect(db.events().map((r) => r.message)).not.toContain('second')
+})
+
+test.each([{ itemsView: 'summary' }, { status: 'inProgress' }])(
+  'incomplete history cannot prove absence %j',
+  async (extra) => {
+    const { h, server } = fixture()
+    server.call.mockResolvedValue({ thread: { id: thread, turns: [{ ...extra, items: [] }] } })
+    await expect(holds(h.server, thread, 'x')).rejects.toThrow(/完整/)
+  },
+)
+test('a notice included with an assessment is recovered by client id without injection', async () => {
+  const { h, db, server } = fixture()
+  const j = accepted(h)
+  h.engine.report(j.id, { state: 'waiting', summary: 'notice' })
+  const clientId = h.delivery.prepareBatch(thread, 'eval', mail(db))
+  server.call.mockResolvedValue({
+    thread: { id: thread, turns: [{ items: [{ type: 'userMessage', clientId }] }] },
+  })
+  h.tick()
+  await db.effects.idle()
+  expect(mail(db)).toEqual([])
+  expect(server.call.mock.calls.map(([method]) => method)).toEqual(['thread/read'])
+})
+
+test.each([true, false])(
+  'turn/start response and notification confirm once, event first=%s',
+  async (first) => {
+    const { server } = fixture()
+    const started = vi.fn()
+    const event = () =>
+      server.emit('event', 'turn/started', { threadId: thread, turn: { id: 'one' } })
+    server.call.mockImplementation(async (method, params) => {
+      expect(params.clientUserMessageId).toBe('stable')
+      if (first) event()
+      return { turn: { id: 'one' } }
+    })
+    const result = Server.prototype.run.call(server, thread, 'test', started, {
+      clientUserMessageId: 'stable',
+    })
+    await new Promise((resolve) => setImmediate(resolve))
+    event()
+    server.emit('event', 'turn/completed', {
+      threadId: thread,
+      turn: { id: 'one', status: 'completed' },
+    })
+    expect(await result).toBe('completed')
+    expect(started).toHaveBeenCalledTimes(1)
+  },
+)

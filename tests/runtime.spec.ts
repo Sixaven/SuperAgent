@@ -62,15 +62,25 @@ test('publication reconciles an existing PR and refuses a mismatched remote', as
   const { h, db, id } = accepted(true)
   const cfg = config.parse({ github: { repository: 'sample/demo', account: 'dev' } }).github!
   const hub = new Github(h, cfg, 'test')
-  const git = vi.spyOn(ws, 'git').mockResolvedValue('https://github.com/sample/demo.git')
+  const git = vi
+    .spyOn(ws, 'git')
+    .mockImplementation(async (_, op) =>
+      op === 'rev-parse' ? 'a'.repeat(40) : 'https://github.com/sample/demo.git',
+    )
   try {
-    const api = vi
-      .spyOn(hub, 'api')
-      .mockResolvedValue([{ state: 'open', base: { ref: 'main' }, number: 11, html_url: 'mock' }])
+    const api = vi.spyOn(hub, 'api').mockResolvedValue([
+      {
+        state: 'open',
+        base: { ref: 'main' },
+        number: 11,
+        head: { ref: 'superagent/test', sha: 'a'.repeat(40), repo: { full_name: 'sample/demo' } },
+        html_url: 'mock',
+      },
+    ])
     const w = { path: 'dir', id, branch: 'superagent/test', base: 'base', target: 'main' }
     expect(await hub.publish(w, 'ok')).toBe('11')
     expect(api).toHaveBeenCalledTimes(1)
-    expect(git).toHaveBeenCalledWith('dir', 'push', 'origin', 'HEAD:refs/heads/superagent/test')
+    expect(git.mock.calls.filter(([, action]) => action === 'push')).toHaveLength(0)
     git.mockResolvedValue('https://github.com/other/project.git')
     await expect(hub.publish(w, 'ok')).rejects.toThrow()
     expect(api).toHaveBeenCalledTimes(1)
@@ -128,7 +138,11 @@ test('PR publication retries after lost create response without a second POST', 
     config.parse({ github: { repository: 'sample/demo', account: 'dev' } }).github!,
     'fixture',
   )
-  const git = vi.spyOn(ws, 'git').mockResolvedValue('https://github.com/sample/demo.git')
+  const git = vi
+    .spyOn(ws, 'git')
+    .mockImplementation(async (_, op) =>
+      op === 'rev-parse' ? 'a'.repeat(40) : 'https://github.com/sample/demo.git',
+    )
   const w = { path: 'dir', id, branch: 'superagent/job', base: 'base', target: 'main' }
   const api = vi.spyOn(hub, 'api')
   let created = false
@@ -137,7 +151,21 @@ test('PR publication retries after lost create response without a second POST', 
       created = true
       throw Error('lost response')
     }
-    return created ? [{ number: 13, state: 'open', base: { ref: 'main' }, html_url: 'pr' }] : []
+    return created
+      ? [
+          {
+            number: 13,
+            head: {
+              ref: 'superagent/job',
+              sha: 'a'.repeat(40),
+              repo: { full_name: 'sample/demo' },
+            },
+            state: 'open',
+            base: { ref: 'main' },
+            html_url: 'pr',
+          },
+        ]
+      : []
   })
   try {
     vi.spyOn(h, 'get').mockReturnValue({ title: 'example' } as ReturnType<Host['get']>)
@@ -146,7 +174,7 @@ test('PR publication retries after lost create response without a second POST', 
     expect(api.mock.calls.filter(([path]) => path === '/pulls')).toHaveLength(1)
     git.mockResolvedValue('https://github.com/sample/demo.git\nhttps://github.com/extra/demo.git')
     await expect(hub.publish(w, 'summary')).rejects.toThrow('origin')
-    expect(git.mock.calls.filter(([, action]) => action === 'push')).toHaveLength(2)
+    expect(git.mock.calls.filter(([, action]) => action === 'push')).toHaveLength(1)
   } finally {
     git.mockRestore()
     db.db.close()
@@ -567,16 +595,21 @@ test('inbox atomically records followups and reports, acks only the sent snapsho
   h.busy.add(id)
   server.call = vi.fn().mockRejectedValueOnce(Error('offline'))
   h.tick()
-  await vi.waitFor(() => expect(h.busy.has('main')).toBe(false))
+  await db.effects.idle()
+  expect(server.call).toHaveBeenCalledWith('thread/inject_items', expect.anything())
   expect(mail(db)).toHaveLength(1)
   const next = new Host(db, 'demo', 'demo', undefined, server)
   next.threads.set('main', 'router')
   next.busy.add(id)
-  server.call = vi.fn().mockResolvedValue({})
+  server.call = vi.fn(async (method) =>
+    method === 'thread/read' ? { thread: { id: 'router', turns: [] } } : {},
+  )
+  db.db.exec('UPDATE effect SET due=0')
   next.tick()
-  await vi.waitFor(() => expect(mail(db)).toEqual([]))
+  await db.effects.idle()
+  expect(mail(db)).toHaveLength(1)
   expect(server.call).toHaveBeenCalledWith(
-    'thread/inject_items',
+    'thread/read',
     expect.objectContaining({ threadId: 'router' }),
   )
   db.db.close()

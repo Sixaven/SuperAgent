@@ -18,6 +18,7 @@ import { stripVTControlCharacters } from 'node:util'
 import { retryAt } from './recovery.ts'
 import { Store, type Job } from './store.ts'
 import { Host } from './host.ts'
+import { reconcile } from './publication.ts'
 import { Github, config } from './github.ts'
 import { Navigation } from './ui/navigation.ts'
 import { command, help } from './console.ts'
@@ -78,6 +79,7 @@ async function daemon() {
           ending = true
           clearInterval(timer)
           h.closing = true
+          await db.effects.drain()
           h.server.close()
           server.close()
           return '后台已停止'
@@ -101,7 +103,10 @@ async function daemon() {
   }
   const h = new Host(db, repo, workspaceRoot, settings)
   const github = settings.github ? new Github(h, settings.github, token) : undefined
-  if (github) h.publish = github.publish.bind(github)
+  if (github) {
+    h.publish = settings.delivery === 'github' ? github.publish.bind(github) : undefined
+    h.reconcile = (p) => reconcile(github, p)
+  }
   h.reload = () => {
     const next = config.parse(existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {})
     if (
@@ -110,7 +115,10 @@ async function daemon() {
     )
       throw Error('切换 GitHub 来源或身份需重启后台')
     h.engine.authorization.update(next)
-    if (github && next.github) github.cfg = next.github
+    if (github && next.github) {
+      github.cfg = next.github
+      h.publish = next.delivery === 'github' ? github.publish.bind(github) : undefined
+    }
     h.tick()
   }
   await h.init()

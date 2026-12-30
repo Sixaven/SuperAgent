@@ -1,9 +1,11 @@
+import { Outbox } from './outbox.ts'
 import { InboxEngine } from './inbox.ts'
 import { type Trigger } from './core/index.ts'
 import { Store } from './store.ts'
 import { Authorization } from './authorization.ts'
 import type { Configuration } from './github.ts'
 export function build(db: Store, options: Configuration = { delivery: 'local' }) {
+  db.resetEffects()
   const authorization = new Authorization(db, options)
   const engine = new InboxEngine(
     {
@@ -29,14 +31,7 @@ export function build(db: Store, options: Configuration = { delivery: 'local' })
           db.queue('stop', t.id, a.id)
         },
       },
-      outbox: {
-        send: (m) => {
-          db.set('out', m.id, m)
-          db.log(m.ticketId ?? '', m.text)
-        },
-        status: (id) => (db.get('out', id) ? 'sent' : undefined),
-        withdraw: (id) => db.remove('out', id),
-      },
+      outbox: new Outbox(db),
       emit: (e) =>
         db.log('ticketId' in e.data ? e.data.ticketId : '', e.type + ' ' + JSON.stringify(e.data)),
     },

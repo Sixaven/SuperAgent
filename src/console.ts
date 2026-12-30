@@ -9,6 +9,8 @@ import { local } from './engine.ts'
 import { git, merge, type Workspace } from './workspace.ts'
 import { randomUUID } from 'node:crypto'
 export const help = [
+  '  /resume-publish 编号 完整提交哈希  核对已有推送后继续创建 PR',
+  '  /publication 编号 查看发布记录           /reconcile 编号 核对 PR',
   '  /policy 查看策略版本                     /reload 重新加载授权与交付配置',
   '  直接输入需求，或 /new 需求               /list 查看工单',
   '  /watch 编号 实时跟踪                    /tree 编号 查看分工',
@@ -38,7 +40,7 @@ export async function command(h: Host, line: string) {
   }
   if (cmd === '/policy' || cmd === '/reload') return h.engine.authorization.describe()
   if (cmd === '/help') return help
-  if (cmd === '/health') return h.recovery.health()
+  if (cmd === '/health') return h.recovery.health() + '\n投递 ' + JSON.stringify(db.board.all)
   if (cmd === '/inbox')
     return (
       mail(db)
@@ -129,6 +131,21 @@ export async function command(h: Host, line: string) {
   const t = h.get(id),
     w = db.get<Workspace>('tree', t.id)
   switch (cmd) {
+    case '/publication': {
+      const p = db.get<import('./publication.ts').Publication>('publication', t.id)
+      return p ? [p.repository, p.branch, p.head, p.phase, p.pr].join(' ') : '暂无发布记录'
+    }
+    case '/resume-publish':
+    case '/reconcile': {
+      if (h.busy.has(t.id)) throw Error('工单还在执行')
+      h.busy.add(t.id)
+      try {
+        if (cmd === '/resume-publish') return await h.resumePublication(t.id, parts[0])
+        return await h.recoverPublication(t.id)
+      } finally {
+        h.busy.delete(t.id)
+      }
+    }
     case '/follow':
     case '/unfollow': {
       const source = h.get(parts[0])
@@ -206,6 +223,19 @@ export async function command(h: Host, line: string) {
       return h.engine.requestStatus(t.id) ? '已请求执行者汇报状态' : '仅等待事件的工单可请求汇报'
     case '/retry':
       if (h.busy.has(t.id)) throw Error('尚未收尾')
+      {
+        const p = db.get<import('./publication.ts').Publication>('publication', t.id)
+        if (p && p.phase !== 'bound') throw Error('发布结果待核对，请先使用 /reconcile')
+        const ref = t.assignments.at(-1)?.id
+        if (ref && h.delivery.pending(t.id, ref)) {
+          h.busy.add(t.id)
+          try {
+            await h.delivery.reconcile(t.id, ref)
+          } finally {
+            h.busy.delete(t.id)
+          }
+        }
+      }
       h.engine.retryTicket(t.id)
       return '已登记重试'
     case '/settle': {

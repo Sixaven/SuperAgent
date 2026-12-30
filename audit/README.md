@@ -1,5 +1,7 @@
 # SuperAgent 源码对齐审计
 
+> **P0.2 后续进展**　[Effects](../src/app/effects.ts)、HealthBoard、队列测试和异步夹具原样迁入，清单共 28 项。主会话通知、Worker 输入、本地回复和 GitHub 发布均已加入持久回执或恢复检查。见 [投递实现](../src/delivery.ts) 与 [发布恢复说明](../README.md#发布中断与对账)。下文统计保留审计时的版本。
+
 > **P0.1 后续进展**　下文与文件索引保留历史基线。当前已原样引入 admission、limits、policy，清单共 24 项。[授权适配](../src/authorization.ts) 和 [集成测试](../tests/authorization.spec.ts) 已接入。探针 A 现为 inferred，B 现为 false。B 改用独立的点名请求建单，因为 A 已不能直接接单。C 至 F 留待后续。详见 [运行说明](../README.md#准入撤权与配置重载)。
 
 本地基线 `cbd54f1c980647cd3c00f4c2aa8e5e20893f87ce`，对照 [DeepSeek 固定提交 8c32a9d](https://github.com/deepseek-ai/dsh-superagent-prototype/tree/8c32a9dc5d72c033816c6a8110b37f40cf94fba4)。本次只审计与复现，未改调度行为。结论只适用于这两个版本。
