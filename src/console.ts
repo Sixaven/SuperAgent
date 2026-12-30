@@ -9,6 +9,7 @@ import { local } from './engine.ts'
 import { git, merge, type Workspace } from './workspace.ts'
 import { randomUUID } from 'node:crypto'
 export const help = [
+  '  /policy 查看策略版本                     /reload 重新加载授权与交付配置',
   '  直接输入需求，或 /new 需求               /list 查看工单',
   '  /watch 编号 实时跟踪                    /tree 编号 查看分工',
   '  /timeline 编号 执行时间线               /tokens 编号 线程用量',
@@ -31,6 +32,11 @@ export const help = [
 export async function command(h: Host, line: string) {
   const [cmd, id, ...parts] = line.trim().split(/\s+/)
   const db = h.db
+  if (cmd === '/reload') {
+    if (!h.reload) throw Error('当前未启用配置重载')
+    h.reload()
+  }
+  if (cmd === '/policy' || cmd === '/reload') return h.engine.authorization.describe()
   if (cmd === '/help') return help
   if (cmd === '/health') return h.recovery.health()
   if (cmd === '/inbox')

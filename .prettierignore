@@ -1,0 +1,4 @@
+# Unmodified upstream files verified by npm run verify
+src/admission.ts
+src/limits.ts
+src/policy.ts

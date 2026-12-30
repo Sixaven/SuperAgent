@@ -88,6 +88,15 @@ npm start
 - 仅支持 github.com。Checks 每页读取 100 项，分页失败时保留上一份快照。相同提交上已知的失败项不会因其他检查变化重复派发。推送前要求 origin 仅有一个推送地址且与配置匹配。API 限流或网络中断时延迟重试。使用相同工单分支核对已存在的 PR，外部操作与 SQLite 不能跨系统原子提交。断网后应通过 /log 和远程仓库核对。
 - 这是本机个人开发工具。Agent 可以在工作区执行目标仓库命令。仅对可信代码使用。通过委派工具创建的子线程使用只读沙箱，模型原生派生的其他线程仍依赖其自身权限配置，工作树隔离以工单为单位。默认策略只接收明确授权的开发请求，不自动认领陌生人消息。
 
+### 准入、撤权与配置重载
+
+- 仅处理已被轮询采集的事件。白名单按 GitHub 用户名忽略大小写匹配。点名机器人的白名单请求可以进入研判，已有工单线程内的授权追加可直接到 Worker。开启全仓观察不会自动接单，陌生人和机器人不能通过人工消息入口派工。
+- 顶层 `evaluation` 默认 `observe`。未点名且无在办关系的白名单消息按原版归为推断候选，本地直接记录忽略，不启动模型。设为 `off` 可关闭推断。可在 `github.admission` 下按 `issues`、`pulls`、`comments` 分别设置，例如 `{"issues":{"listedUnaddressed":"ignore"}}`。只接受 `ignore` 或 `inferred`。暂未开放 `auto`。
+- 编辑 config.json 后在终端输入 `/reload` 才应用变更，或重启后台。用 `/policy` 查看版本、推断方式、交付目标与名单。重载可调整白名单、观察和跟踪选项、交付模式及轮询间隔。首次接入、移除 GitHub 或更换账号、凭据需要重启。已绑定的仓库不能直接换成另一仓库。配置错误会拒绝重载。
+- 启动与重载时复核在办工单。策略版本改变会让未决研判重新排队，轮询间隔变化不改变版本。撤销发起人权限会停止对应工单，清理待执行任务并请求中断活跃 Worker。重新授权后需重新提交。旧版只记录 listed 且无法确认曾点名的 GitHub 工单也会停止。已执行的本地操作和发出的网络请求无法撤回。
+- 只有收件时已允许向同一仓库、同一机器人身份交付的请求，才可在当前配置仍授权时发布。升级前没有记录发布授权的工单及本地请求保留本地成果。远端查询后、推送后分别复核，若推送已经完成，撤权可以阻止后续建 PR，但不会删除分支。
+- Git、依赖准备与 App Server 子进程不继承宿主 Git 仓库定位变量、环境注入的 Git 配置项及常见 GitHub 令牌。仍需信任所在机器和目标项目，本机 Git 凭据不是进程隔离边界。
+
 ## 故障恢复和上下文交接
 
 [恢复调度](src/recovery.ts) 使用原版 [瞬时错误判定](src/transient.ts) 和 [RetryHealth](src/app/retry-health.ts)。原版的 RetryHealth 只跟踪额度重试，Codex 的账户复查、持久化排队和线程切换由本地适配层实现。
@@ -121,4 +130,4 @@ npm start
 - `npm run probe:parallel` 在临时 Git 仓库发起两张工单，验证真实轮次重叠、相同文件名内容互不干扰、提交与工单匹配。
 - `npm run probe:stop` 委派子 Agent 执行一个写入自身 PID 的定时进程，中断父会话，核对线程、终端列表和进程是否提前退出。
 
-上游 [DeepSeek SuperAgent 原型](https://github.com/deepseek-ai/dsh-superagent-prototype/tree/8c32a9dc5d72c033816c6a8110b37f40cf94fba4) 采用 [MIT 许可](LICENSE.deepseek)。[校验清单](UPSTREAM.sha256) 包括未修改的 src/core、src/app/retry-health.ts、GitHub 事件与文本工具、两套上游测试及许可证。保留原版源码风格。SQLite 适配、宿主、终端和 Codex 协议为本项目实现。
+上游 [DeepSeek SuperAgent 原型](https://github.com/deepseek-ai/dsh-superagent-prototype/tree/8c32a9dc5d72c033816c6a8110b37f40cf94fba4) 采用 [MIT 许可](LICENSE.deepseek)。[校验清单](UPSTREAM.sha256) 包括未修改的 src/core、src/admission.ts、src/policy.ts、src/limits.ts、src/app/retry-health.ts、GitHub 事件与文本工具、两套上游测试及许可证。保留原版源码风格。SQLite 适配、宿主、终端和 Codex 协议为本项目实现。

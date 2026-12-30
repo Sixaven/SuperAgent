@@ -1,3 +1,4 @@
+import { childEnvironment } from './infra/environment.ts'
 import { Recovery, retryAt } from './recovery.ts'
 import { handoff, checkpoint, continuation } from './handoff.ts'
 import { RoutingContext, note, follow, related, read } from './context.ts'
@@ -48,15 +49,16 @@ export class Host {
   active = new Map<string, Active>()
   threads = new Map<string, string>()
   closing = false
+  reload?: () => void
   publish?: (w: Workspace, summary: string) => Promise<string>
   constructor(
     public db: Store,
     public repo: string,
     public home: string,
-    allowed: string[] = [],
+    options: import('./github.ts').Configuration = { delivery: 'local' },
     public server = new Server(),
   ) {
-    this.engine = build(db, allowed)
+    this.engine = build(db, options)
     this.recovery = new Recovery(db)
     this.server.on('event', (method, p) => {
       try {
@@ -230,6 +232,10 @@ export class Host {
           void this.interrupt(a).catch((e) => this.db.log(job.id, String(e)))
         continue
       }
+      if (job.kind !== 'assessment' && !this.current(job)) {
+        this.db.remove('queue', job.key)
+        continue
+      }
       if (this.busy.has(key)) {
         if (
           job.kind === 'delivery' &&
@@ -311,11 +317,22 @@ export class Host {
   }
   current(j: Job) {
     const t = this.db.tickets.get(j.id)
-    return t && !t.ended && latestAssignment(t)?.id === j.ref ? t : undefined
+    return t &&
+      !t.ended &&
+      this.engine.authorization.permits(t) &&
+      latestAssignment(t)?.id === j.ref
+      ? t
+      : undefined
   }
   async assess(j: Job) {
     const c = this.engine.candidate(j.id)
     if (!c || c.evalId !== j.ref) return
+    // Observe-only candidates never enter a model turn or reach tools with side effects.
+    const requests = this.engine.authorization.requests(c)
+    if (c.strength === 'inferred' || !requests.length) {
+      this.engine.decide(j.id, { kind: 'ignore', evalId: j.ref, reason: '仅观察，未收到明确授权' })
+      return
+    }
     // Check the candidate again after opening a session. A previous attempt may have expired.
     const thread = await this.session('main', this.repo, false)
     if (this.engine.candidate(j.id)?.evalId !== j.ref) return
@@ -349,7 +366,7 @@ export class Host {
         ) {
           // The Engine re-evaluates other messages in a batch after an attach.
           // A stop consumes the entire batch, so require a single explicit request.
-          const named = c.triggers.filter((t) => t.text.includes(d.target))
+          const named = requests.filter((t) => t.text.includes(d.target))
           if (named.length !== 1 || (d.kind === 'stop' && c.triggers.length !== 1))
             throw Error('目标消息不唯一')
           if (d.kind === 'attach') {
@@ -371,7 +388,7 @@ export class Host {
           JSON.stringify({
             inbox: batch.length ? envelope(batch) : undefined,
             reports: context.available.map((r) => r.body),
-            requests: c.triggers.map((t) => ({
+            requests: requests.map((t) => ({
               text: t.text,
               source: t.source,
               handbacks: this.db.triggers.disposition(t.id)?.handbacks,
@@ -406,6 +423,9 @@ export class Host {
       if (i.kind !== 'trigger') return i
       const trigger = this.db.triggers.get(i.triggerId)
       if (!trigger) throw Error('找不到原始消息 ' + i.triggerId)
+      if (trigger.human && !this.engine.authorization.accepts(trigger)) {
+        return { kind: 'note', text: '该消息的发送者已不在授权列表中，跳过内容。' }
+      }
       return {
         kind: i.kind,
         triggerId: i.triggerId,
@@ -507,7 +527,7 @@ export class Host {
           process.platform === 'win32'
             ? ['/d', '/c', 'npm.cmd ci --ignore-scripts --no-audit --no-fund']
             : ['ci', '--ignore-scripts', '--no-audit', '--no-fund'],
-          { cwd: w.path, windowsHide: true, timeout: 180000 },
+          { cwd: w.path, env: childEnvironment(), windowsHide: true, timeout: 180000 },
         )
       }
     }
@@ -519,7 +539,7 @@ export class Host {
     const ids = t.undelivered
     if (j.kind === 'delivery' && !ids.length && !this.db.get('retry', ref)) return
     const changes = this.inputs(t, ids)
-    const goal = t.origin.triggerIds.map((x) => this.db.triggers.get(x)?.text)
+    const goal = this.engine.authorization.goals(t)
     const active: Active = { thread, ref, children: new Set(), job: j }
     const statusOnly =
       ids.length > 0 && ids.every((input) => input.startsWith('status:' + id + ':'))
@@ -744,6 +764,7 @@ export class Host {
       this.db.log(id, '交付 ' + w.branch + ' ' + head)
       if (
         this.publish &&
+        this.engine.authorization.canPublish(t) &&
         head !== w.base &&
         this.current(j) &&
         !this.current(j)?.undelivered.length

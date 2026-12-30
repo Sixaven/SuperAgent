@@ -14,12 +14,19 @@ import { key, type Trigger } from './core/index.ts'
 
 export const config = z
   .strictObject({
+    evaluation: z.enum(['observe', 'off']).default('observe'),
     delivery: z.enum(['local', 'github']).default('local'),
     github: z
       .strictObject({
         repository: z.string().regex(/^[\w.-]+\/[\w.-]+$/),
-        account: z.string().min(1),
-        allowed: z.array(z.string().min(1)).default([]),
+        account: z.string().trim().min(1),
+        allowed: z.array(z.string().trim().min(1)).default([]),
+        admission: z
+          .partialRecord(
+            z.enum(['issues', 'pulls', 'comments']),
+            z.strictObject({ listedUnaddressed: z.enum(['inferred', 'ignore']) }),
+          )
+          .optional(),
         pollSeconds: z.number().int().min(60).max(3600).default(60),
         observeIssues: z.boolean().default(false),
         observePulls: z.boolean().default(false),
@@ -32,6 +39,9 @@ export const config = z
       .optional(),
   })
   .refine((c) => c.delivery !== 'github' || c.github, '缺少 github 配置')
+export type Configuration = Omit<z.infer<typeof config>, 'evaluation'> & {
+  evaluation?: 'observe' | 'off'
+}
 type Settings = NonNullable<z.infer<typeof config>['github']>
 export class Github {
   next = 0
@@ -79,6 +89,12 @@ export class Github {
     throw Error('分页过多，保留游标')
   }
   async publish(w: Workspace, summary: string) {
+    const check = () => {
+      const ticket = this.host.db.tickets.get(w.id)
+      if (!ticket || !this.host.engine.authorization.canPublish(ticket, this.cfg.repository))
+        throw Error('GitHub 发布授权失效')
+    }
+    check()
     const origin = await git(w.path, 'remote', 'get-url', '--push', '--all', 'origin')
     const repo = this.cfg.repository.toLowerCase()
     if (
@@ -95,7 +111,9 @@ export class Github {
     )
     if (previous && (previous.state !== 'open' || previous.base.ref !== w.target))
       throw Error('旧 PR 已关闭或目标不同，请人工核对')
+    check()
     await git(w.path, 'push', 'origin', 'HEAD:refs/heads/' + w.branch)
+    check()
     const pr =
       previous ??
       (await this.api('/pulls', {
@@ -108,7 +126,7 @@ export class Github {
     return String(pr.number)
   }
   ingest(t: Trigger) {
-    if (!t.human || !this.cfg.allowed.includes(t.actor.id) || !t.text.trim()) return
+    if (!this.host.engine.authorization.accepts(t) || !t.text.trim()) return
     this.host.engine.receive(t)
   }
   async poll() {

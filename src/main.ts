@@ -93,14 +93,26 @@ async function daemon() {
     server.listen(endpoint, () => ok())
   })
   const db = new Store(join(home, 'superagent.sqlite'))
-  const h = new Host(db, repo, workspaceRoot, settings.github?.allowed)
-  const github = settings.github ? new Github(h, settings.github, token) : undefined
   if (settings.github) {
     const prior = db.get<string>('github', 'repo')
     if (prior && prior !== settings.github.repository) throw Error('目标已绑定其他 GitHub 仓库')
+    if (!token) throw Error('缺少 GitHub 凭据')
     db.set('github', 'repo', settings.github.repository)
   }
-  if (settings.delivery === 'github' && github) h.publish = github.publish.bind(github)
+  const h = new Host(db, repo, workspaceRoot, settings)
+  const github = settings.github ? new Github(h, settings.github, token) : undefined
+  if (github) h.publish = github.publish.bind(github)
+  h.reload = () => {
+    const next = config.parse(existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {})
+    if (
+      next.github?.repository !== settings.github?.repository ||
+      next.github?.account !== settings.github?.account
+    )
+      throw Error('切换 GitHub 来源或身份需重启后台')
+    h.engine.authorization.update(next)
+    if (github && next.github) github.cfg = next.github
+    h.tick()
+  }
   await h.init()
   h.server.once('disconnect', () => {
     if (!ending) process.exit(2)

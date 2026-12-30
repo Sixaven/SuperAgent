@@ -1,5 +1,7 @@
 # SuperAgent 源码对齐审计
 
+> **P0.1 后续进展**　下文与文件索引保留历史基线。当前已原样引入 admission、limits、policy，清单共 24 项。[授权适配](../src/authorization.ts) 和 [集成测试](../tests/authorization.spec.ts) 已接入。探针 A 现为 inferred，B 现为 false。B 改用独立的点名请求建单，因为 A 已不能直接接单。C 至 F 留待后续。详见 [运行说明](../README.md#准入撤权与配置重载)。
+
 本地基线 `cbd54f1c980647cd3c00f4c2aa8e5e20893f87ce`，对照 [DeepSeek 固定提交 8c32a9d](https://github.com/deepseek-ai/dsh-superagent-prototype/tree/8c32a9dc5d72c033816c6a8110b37f40cf94fba4)。本次只审计与复现，未改调度行为。结论只适用于这两个版本。
 
 **工单状态机可以继续原样保留。下一轮优先修 GitHub 准入、任务授权和投递恢复。** 当前适合默认本地交付。修复前建议保持全仓观察关闭，先在受控仓库验证 PR 模式。普通 Issue 被视为显式请求的路径已复现，但评估器仍需作出接单决定。

@@ -35,6 +35,7 @@ export class InboxEngine extends Engine {
   constructor(
     options: EngineOptions,
     private db: Store,
+    readonly authorization: import('./authorization.ts').Authorization,
   ) {
     super(options)
   }
@@ -58,7 +59,10 @@ export class InboxEngine extends Engine {
   override receive(trigger: Trigger) {
     return this.db.atomic(() => {
       const result = super.receive(trigger)
-      if (result === 'stored') this.followup(trigger.id)
+      if (result === 'stored') {
+        this.authorization.record(trigger)
+        this.followup(trigger.id)
+      }
       return result
     })
   }

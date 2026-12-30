@@ -1,30 +1,15 @@
 import { InboxEngine } from './inbox.ts'
-import { type Trigger, type Policy } from './core/index.ts'
+import { type Trigger } from './core/index.ts'
 import { Store } from './store.ts'
-export function build(db: Store, allowed: string[] = []) {
-  const policy: Policy = {
-    paused: false,
-    version: 'local-1',
-    evalTimeoutMs: 180000,
-    admitsInferred: () => false,
-    revalidate: (m) => m.actor.source === 'local' || allowed.includes(m.actor.id),
-    gate: (t) =>
-      t.human &&
-      ((t.source === 'local' && t.actor.id === 'operator') ||
-        (t.source === 'github' && allowed.includes(t.actor.id)))
-        ? { admissible: true, strength: 'explicit', basis: { via: 'listed' } }
-        : { admissible: false, reason: 'untrusted' },
-  }
-  return new InboxEngine(
+import { Authorization } from './authorization.ts'
+import type { Configuration } from './github.ts'
+export function build(db: Store, options: Configuration = { delivery: 'local' }) {
+  const authorization = new Authorization(db, options)
+  const engine = new InboxEngine(
     {
       repo: db,
-      policy: () => policy,
-      scope: {
-        scope: (t) =>
-          ['local', 'github'].includes(t.source)
-            ? { listened: true, observed: false }
-            : { listened: false, reason: 'unknown source' },
-      },
+      policy: () => authorization.policy,
+      scope: { scope: (input) => authorization.scope.scope(input) },
       assessor: {
         request: (c) => db.queue('assessment', c.triggers[0].id, c.evalId),
         release: (id) => {
@@ -56,7 +41,10 @@ export function build(db: Store, allowed: string[] = []) {
         db.log('ticketId' in e.data ? e.data.ticketId : '', e.type + ' ' + JSON.stringify(e.data)),
     },
     db,
+    authorization,
   )
+  authorization.connect(engine)
+  return engine
 }
 export function local(text: string, id: string, thread = id): Trigger {
   if (!text.trim()) throw Error('请输入任务')

@@ -1,5 +1,6 @@
 {
   "delivery": "github",
+  "evaluation": "observe",
   "github": {
     "repository": "Sixaven/StudyAgent",
     "account": "your-bot-login",

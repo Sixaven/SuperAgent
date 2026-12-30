@@ -15,7 +15,7 @@ import { git } from '../src/workspace.ts'
 function fixture() {
   const db = new Store(':memory:')
   const server = Object.assign(new EventEmitter(), { approvals: new Map() }) as unknown as Server
-  const h = new Host(db, 'test', 'test', [], server)
+  const h = new Host(db, 'test', 'test', undefined, server)
   h.engine.receive(local('测试', 'a'))
   h.engine.evaluateDue()
   const [job] = db.list<Job>('queue')

@@ -1,3 +1,4 @@
+import { childEnvironment } from './infra/environment.ts'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { existsSync, mkdirSync } from 'node:fs'
@@ -9,7 +10,7 @@ export async function git(cwd: string, ...args: string[]) {
     windowsHide: true,
     timeout: 90000,
     maxBuffer: 4e6,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    env: { ...childEnvironment(), GIT_TERMINAL_PROMPT: '0' },
   })
   return args.includes('-z') ? r.stdout : r.stdout.trim()
 }

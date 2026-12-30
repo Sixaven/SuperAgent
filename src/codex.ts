@@ -1,3 +1,4 @@
+import { childEnvironment } from './infra/environment.ts'
 import { ModelFailure } from './recovery.ts'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
@@ -26,6 +27,7 @@ type Message = {
 export class Server extends EventEmitter {
   proc = spawn('codex', ['app-server', '--stdio'], {
     windowsHide: true,
+    env: childEnvironment(),
     stdio: ['pipe', 'pipe', 'inherit'],
   })
   serial = 0

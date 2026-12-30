@@ -20,7 +20,7 @@ function fixture() {
     send: vi.fn(),
   }) as any as Server
   const db = new Store(':memory:')
-  const h = new Host(db, 'demo', 'demo', [], server)
+  const h = new Host(db, 'demo', 'demo', undefined, server)
   return { h, db, server }
 }
 test('disconnected TUI does not grant approval, reply is one shot', async () => {
@@ -59,7 +59,7 @@ test('interrupted work requires a human before retry and preserves assignment hi
   db.db.close()
 })
 test('publication reconciles an existing PR and refuses a mismatched remote', async () => {
-  const { h, db } = fixture()
+  const { h, db, id } = accepted(true)
   const cfg = config.parse({ github: { repository: 'sample/demo', account: 'dev' } }).github!
   const hub = new Github(h, cfg, 'test')
   const git = vi.spyOn(ws, 'git').mockResolvedValue('https://github.com/sample/demo.git')
@@ -67,7 +67,7 @@ test('publication reconciles an existing PR and refuses a mismatched remote', as
     const api = vi
       .spyOn(hub, 'api')
       .mockResolvedValue([{ state: 'open', base: { ref: 'main' }, number: 11, html_url: 'mock' }])
-    const w = { path: 'dir', id: 'ticket', branch: 'superagent/test', base: 'base', target: 'main' }
+    const w = { path: 'dir', id, branch: 'superagent/test', base: 'base', target: 'main' }
     expect(await hub.publish(w, 'ok')).toBe('11')
     expect(api).toHaveBeenCalledTimes(1)
     expect(git).toHaveBeenCalledWith('dir', 'push', 'origin', 'HEAD:refs/heads/superagent/test')
@@ -122,14 +122,14 @@ test('a failed child check does not prevent sibling cleanup', async () => {
   db.db.close()
 })
 test('PR publication retries after lost create response without a second POST', async () => {
-  const { h, db } = fixture()
+  const { h, db, id } = accepted(true)
   const hub = new Github(
     h,
     config.parse({ github: { repository: 'sample/demo', account: 'dev' } }).github!,
     'fixture',
   )
   const git = vi.spyOn(ws, 'git').mockResolvedValue('https://github.com/sample/demo.git')
-  const w = { path: 'dir', id: 'job', branch: 'superagent/job', base: 'base', target: 'main' }
+  const w = { path: 'dir', id, branch: 'superagent/job', base: 'base', target: 'main' }
   const api = vi.spyOn(hub, 'api')
   let created = false
   api.mockImplementation(async (path, body) => {
@@ -181,8 +181,12 @@ test('TUI retains unsettled state after failure and supports explicit cleanup on
   db.db.close()
 })
 
-function accepted() {
+function accepted(publish = false) {
   const f = fixture()
+  if (publish)
+    f.h.engine.authorization.update(
+      config.parse({ delivery: 'github', github: { repository: 'sample/demo', account: 'dev' } }),
+    )
   const { h, db } = f
   h.engine.receive(local('original', 'original'))
   h.engine.evaluateDue()
@@ -565,7 +569,7 @@ test('inbox atomically records followups and reports, acks only the sent snapsho
   h.tick()
   await vi.waitFor(() => expect(h.busy.has('main')).toBe(false))
   expect(mail(db)).toHaveLength(1)
-  const next = new Host(db, 'demo', 'demo', [], server)
+  const next = new Host(db, 'demo', 'demo', undefined, server)
   next.threads.set('main', 'router')
   next.busy.add(id)
   server.call = vi.fn().mockResolvedValue({})
@@ -836,7 +840,7 @@ test('budget signal uses the exhausted window, survives restart and never duplic
   const retry = h.recovery.schedule(job, new ModelFailure(info))
   expect(retry?.due).toBe(reset * 1000 + 1000)
   const next = fixture()
-  const restored = new Host(db, 'repo', 'home', [], next.server)
+  const restored = new Host(db, 'repo', 'home', undefined, next.server)
   await restored.init()
   const work = vi.spyOn(restored, 'execute').mockResolvedValue()
   restored.tick()
@@ -1042,7 +1046,7 @@ test('a publishing interruption stays blocked and cannot replay an external acti
   db.db.close()
 })
 test('even a 503 during publication cannot schedule a second publication', async () => {
-  const { db, h, server, id, job } = accepted()
+  const { db, h, server, id, job } = accepted(true)
   db.queue('launch', id, job.ref)
   const prepare = vi
     .spyOn(ws, 'prepare')

@@ -11,10 +11,10 @@ import { issueTrigger } from '../src/sources/github-trigger.ts'
 
 function setup() {
   const db = new Store(':memory:')
-  const engine = build(db, ['alice'])
   const opts = config.parse({
     github: { repository: 'example/repo', account: 'helper', allowed: ['alice'] },
   })
+  const engine = build(db, opts)
   const github = new Github({ db, engine } as Host, opts.github!, 'fixture')
   return { db, engine, github }
 }
@@ -52,7 +52,7 @@ test('GitHub filters authors, deduplicates, respects switches and follows merge'
     created_at: new Date().toISOString(),
     html_url: 'https://github.com/example/repo/issues/3',
     title: 'title',
-    body: 'work',
+    body: '@helper work',
     user: { login: 'alice' },
   }
   github.ingest(issueTrigger({ ...issue, user: { login: 'outsider' } }, 'helper'))

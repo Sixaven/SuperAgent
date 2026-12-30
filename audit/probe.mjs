@@ -1,4 +1,4 @@
-// Read-only alignment probes for cbd54f1. All state lives in memory.
+// Read-only alignment probes adapted from cbd54f1. All state lives in memory.
 // Output records observations, not contracts that preserve current defects.
 import { EventEmitter } from 'node:events'
 import { Host } from '../src/host.ts'
@@ -16,7 +16,9 @@ const host = (allowed = ['alice']) =>
     db,
     'fixture',
     'fixture',
-    allowed,
+    config.parse({
+      github: { repository: 'demo/repo', account: 'robot', allowed, observeIssues: true },
+    }),
     Object.assign(new EventEmitter(), { handlers: new Map() }),
   )
 const h = host()
@@ -55,13 +57,29 @@ try {
     addressed: first.addressed ?? null,
     strength: h.engine.candidate(first.id)?.strength,
   })
-  const id = accept(h.engine, first)
+  const explicit = issueTrigger({ ...issue, number: 8, body: '@robot implement' }, 'robot')
+  const oldId = accept(h.engine, explicit)
+  const oldJob = db.list('queue').find((j) => j.id === oldId)
   const after = host([])
-  console.log('B', { stillRunnable: !!after.current(db.list('queue').find((j) => j.id === id)) })
+  console.log('B', { stillRunnable: !!after.current(oldJob) })
+  h.engine.authorization.update(
+    config.parse({
+      github: {
+        repository: 'demo/repo',
+        account: 'robot',
+        allowed: ['alice'],
+        observeIssues: true,
+      },
+    }),
+  )
+  const id = accept(
+    h.engine,
+    issueTrigger({ ...issue, body: '@robot implement', number: 9 }, 'robot'),
+  )
   const requests = []
   hub.api = async (path) => {
     requests.push(path)
-    if (path.startsWith('/issues/7/comments?'))
+    if (path.startsWith('/issues/9/comments?'))
       return [{ id: 21, user: issue.user, created_at: new Date().toISOString(), body: 'follow up' }]
     return []
   }
@@ -69,7 +87,7 @@ try {
   const input = h.get(id).inputs.find((i) => i.kind === 'trigger')
   const r = db.triggers.get(input.triggerId)
   console.log('C', {
-    request: requests.find((p) => p.startsWith('/issues/7/comments?'))?.split('?')[0],
+    request: requests.find((p) => p.startsWith('/issues/9/comments?'))?.split('?')[0],
     originPr: first.meta.isPr,
     commentPr: r.meta.isPr,
   })
