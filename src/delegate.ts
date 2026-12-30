@@ -12,6 +12,12 @@ export const delegate = tool(
     tasks: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 3 },
   },
 )
+export const background = {
+  ...delegate,
+  name: 'orchestrator_background',
+  description:
+    'Start one batch of read-only tasks asynchronously. Work independently, then report waiting. Findings automatically wake this worker. Do not poll.',
+}
 const batch = z.array(z.string().trim().min(1).max(1500)).min(1).max(3)
 export type Finding = {
   id: string
@@ -37,6 +43,10 @@ export class Delegation {
     this.abort.abort()
   }
   async launch(input: unknown) {
+    return this.start(input)
+  }
+  // Validate synchronously so an invalid background request never receives an acknowledgement.
+  start(input: unknown) {
     const tasks = batch.parse(input)
     if (
       this.pending ||
@@ -47,11 +57,11 @@ export class Delegation {
       throw Error('每轮最多委派三个不同任务，请等待当前批次结束')
     for (const task of tasks) this.issued.add(task)
     this.pending = Promise.all(tasks.map((task) => this.inspect(task)))
-    try {
-      return JSON.stringify(await this.pending)
-    } finally {
-      this.pending = undefined
-    }
+    return this.pending
+      .then((rows) => JSON.stringify(rows))
+      .finally(() => {
+        this.pending = undefined
+      })
   }
   private async inspect(task: string): Promise<Finding> {
     const { server, db, id, run } = this
@@ -107,6 +117,7 @@ export class Delegation {
         },
         { signal },
       )
+      signal.throwIfAborted()
       if (status !== 'completed' || !answer) throw Error('子任务没有返回完整结论 ' + status)
       finding.state = 'completed'
       finding.result = answer

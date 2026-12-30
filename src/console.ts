@@ -1,3 +1,4 @@
+import { link, mail } from './inbox.ts'
 import type { Finding } from './delegate.ts'
 import type { Host } from './host.ts'
 import { dashboard, tree, tokens, timeline, status } from './ui/activity.ts'
@@ -14,6 +15,8 @@ export const help = [
   '  /show 编号 进度和日志                    /tell 编号 追加指令',
   '  /problems 研判失败记录                   /reassess 决策号 重新研判',
   '  /dismiss 决策号 隐藏研判失败记录',
+  '  /inbox 查看待送达通知                    /follow 接收工单 来源工单',
+  '  /unfollow 接收工单 来源工单               /links 查看协作关系',
   '  /tasks 编号 查看委派内容和子任务结论',
   '  /status 编号 请求等待中的执行者汇报',
   '  /settle 编号 重新核对并清理未收尾的终端',
@@ -27,6 +30,19 @@ export async function command(h: Host, line: string) {
   const [cmd, id, ...parts] = line.trim().split(/\s+/)
   const db = h.db
   if (cmd === '/help') return help
+  if (cmd === '/inbox')
+    return (
+      mail(db)
+        .map((r) => r.text)
+        .join('\n') || '暂无待送达的主会话通知'
+    )
+  if (cmd === '/links')
+    return (
+      db
+        .list<{ target: string; source: string }>('links')
+        .map((r) => r.source.slice(0, 8) + ' → ' + r.target.slice(0, 8))
+        .join('\n') || '暂无报告订阅'
+    )
   if (cmd === '/list' || !cmd) {
     const running = db.list<any>('inflight').filter((j) => j.kind === 'assessment').length
     return [
@@ -104,6 +120,17 @@ export async function command(h: Host, line: string) {
   const t = h.get(id),
     w = db.get<Workspace>('tree', t.id)
   switch (cmd) {
+    case '/follow':
+    case '/unfollow': {
+      const source = h.get(parts[0])
+      if (cmd === '/unfollow') {
+        db.remove('links', source.id + ':' + t.id)
+        return '已取消后续报告订阅'
+      }
+      if (t.ended || source.ended) throw Error('只能关联未结束的工单')
+      link(db, t.id, source.id)
+      return '已订阅后续报告，仅传递上下文'
+    }
     case '/tasks':
       return (
         db

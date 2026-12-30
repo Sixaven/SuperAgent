@@ -1,3 +1,5 @@
+import { mail, acknowledge } from '../src/inbox.ts'
+import { untilQuiet, type Execution } from '../src/settle.ts'
 import { RoutingContext, reports } from '../src/context.ts'
 import { Delegation } from '../src/delegate.ts'
 import { EventEmitter } from 'node:events'
@@ -537,5 +539,237 @@ test('stopping the worker interrupts delegated turns and detaches their listener
   expect(JSON.parse(await batch)[0].state).toEqual('interrupted')
   expect(server.call).toHaveBeenCalledWith('turn/interrupt', { threadId: 'child', turnId: 't' })
   expect(server.listenerCount('event')).toBe(1)
+  db.db.close()
+})
+test('inbox atomically records followups and reports, acks only the sent snapshot and survives a failed send', async () => {
+  const { db, h, server, id } = accepted()
+  expect(() =>
+    db.atomic(() => {
+      h.engine.report(id, { state: 'waiting', summary: 'rollback' })
+      throw Error('rollback')
+    }),
+  ).toThrow()
+  h.engine.report(id, { state: 'progress', summary: 'quiet' })
+  expect(mail(db)).toEqual([])
+  await command(h, '/tell ' + id + ' followup')
+  expect(mail(db)[0].text).toContain('follow_up')
+  const sent = mail(db)
+  h.engine.report(id, { state: 'waiting', summary: 'first' })
+  acknowledge(db, sent)
+  expect(mail(db)).toHaveLength(1)
+  db.set('session', 'main', 'router')
+  h.threads.set('main', 'router')
+  h.busy.add(id)
+  server.call = vi.fn().mockRejectedValueOnce(Error('offline'))
+  h.tick()
+  await vi.waitFor(() => expect(h.busy.has('main')).toBe(false))
+  expect(mail(db)).toHaveLength(1)
+  const next = new Host(db, 'demo', 'demo', [], server)
+  next.threads.set('main', 'router')
+  next.busy.add(id)
+  server.call = vi.fn().mockResolvedValue({})
+  next.tick()
+  await vi.waitFor(() => expect(mail(db)).toEqual([]))
+  expect(server.call).toHaveBeenCalledWith(
+    'thread/inject_items',
+    expect.objectContaining({ threadId: 'router' }),
+  )
+  db.db.close()
+})
+test('continuous collaboration rejects cycles and same reports and never reopens a finished receiver', async () => {
+  const { db, h, id } = accepted()
+  h.engine.receive(local('second', 'b'))
+  const other = h.engine.decide('b', {
+    kind: 'accept',
+    title: 'other',
+    scope: 'other',
+    reason: 'ok',
+  }).ticketId!
+  await command(h, '/follow ' + other + ' ' + id)
+  await expect(command(h, '/follow ' + id + ' ' + other)).rejects.toThrow()
+  h.engine.report(id, { state: 'waiting', summary: 'one' })
+  h.engine.report(id, { state: 'waiting', summary: 'one' })
+  expect(h.get(other).inputs).toHaveLength(1)
+  expect(h.get(other).inputs[0].kind).toBe('note')
+  await command(h, '/unfollow ' + other + ' ' + id)
+  h.engine.report(id, { state: 'waiting', summary: 'two' })
+  expect(h.get(other).inputs).toHaveLength(1)
+  await command(h, '/follow ' + other + ' ' + id)
+  const a = h.get(other).assignments[0]
+  h.engine.assignmentStarted(other, a.id)
+  h.engine.inputsDelivered(other, a.id, h.get(other).undelivered)
+  h.engine.report(other, { state: 'ready', summary: 'done' })
+  h.engine.report(id, { state: 'ready', summary: 'done as well' })
+  expect(h.get(other).ended?.outcome).toBe('completed')
+  expect(h.get(other).inputs).toHaveLength(1)
+  db.db.close()
+})
+test('a person can wake a fourth worker while other work stays queued', async () => {
+  const { db, h, id } = accepted()
+  h.busy = new Set(['a', 'b', 'c'])
+  h.engine.note(id, 'context')
+  const execute = vi.spyOn(h, 'execute').mockResolvedValue()
+  h.tick()
+  expect(execute).not.toHaveBeenCalled()
+  await command(h, '/tell ' + id + ' urgent')
+  h.tick()
+  expect(execute).toHaveBeenCalledTimes(1)
+  await vi.waitFor(() => expect(h.busy.has(id)).toBe(false))
+  db.db.close()
+})
+test('worker background completion and concurrent human input resume one assignment once', async () => {
+  const { db, h, id, job, server } = accepted()
+  const prepare = vi
+    .spyOn(ws, 'prepare')
+    .mockResolvedValue({ path: 'demo', branch: 'test', base: 'base', target: 'main', id })
+  vi.spyOn(h, 'drain').mockResolvedValue()
+  let complete!: () => void
+  const gate = new Promise<void>((r) => {
+    complete = r
+  })
+  let turns = 0
+  server.open = async (_cwd, _tools, write) => (write ? 'worker' : 'child')
+  server.run = async (thread, prompt, start) => {
+    start!('turn')
+    if (thread === 'child') {
+      await gate
+      server.emit('event', 'item/completed', {
+        threadId: 'child',
+        turnId: 'turn',
+        item: { type: 'agentMessage', text: 'verified fact' },
+      })
+    } else {
+      const call = server.handlers.get(thread)!
+      if (++turns === 1) {
+        await call('orchestrator_background', { tasks: ['investigate'] }, 'turn')
+        await expect(
+          call('orchestrator_report', { state: 'ready', summary: 'early' }, 'turn'),
+        ).rejects.toThrow()
+      } else {
+        expect(prompt).toContain('verified fact')
+        expect(prompt).toContain('human text')
+      }
+      await call('orchestrator_report', { state: 'waiting', summary: 'waiting' }, 'turn')
+    }
+    return 'completed'
+  }
+  try {
+    const execution = h.execute(job)
+    await vi.waitFor(() => expect(h.active.get(id)?.background).toBe(true))
+    await command(h, '/tell ' + id + ' human text')
+    complete()
+    await execution
+    const queue = db.list<Job>('queue')
+    expect(queue).toHaveLength(1)
+    db.remove('queue', queue[0].key)
+    await h.execute(queue[0])
+    expect(h.get(id).assignments).toHaveLength(1)
+    expect(h.get(id).undelivered).toEqual([])
+    expect(db.list('queue')).toEqual([])
+    expect(turns).toBe(2)
+  } finally {
+    prepare.mockRestore()
+    db.db.close()
+  }
+})
+test('quiet detection waits for a terminal, returns child output and times out without a false success', async () => {
+  const { db, server } = fixture()
+  const run: Execution = { thread: 'parent', ref: 'ref', children: new Set(['child']) }
+  let busy = true
+  server.call = vi.fn(async (method) => {
+    if (method === 'thread/read')
+      return {
+        thread: {
+          status: { type: busy ? 'active' : 'idle' },
+          turns: [{ status: 'completed', items: [{ type: 'agentMessage', text: 'result' }] }],
+        },
+      }
+    return { data: busy ? [{ itemId: 'task' }] : [] }
+  })
+  vi.useFakeTimers()
+  try {
+    const wait = untilQuiet(server, run)
+    await vi.advanceTimersByTimeAsync(10)
+    expect(run.background).toBe(true)
+    busy = false
+    await vi.advanceTimersByTimeAsync(1000)
+    await wait
+    expect(run.wake).toContain('result')
+    expect(run.wake).toContain('task')
+    busy = true
+    const timeout: Execution = { thread: 'parent', ref: 'ref', children: new Set() }
+    await untilQuiet(server, timeout, 0)
+    expect(timeout.timedOut).toBe(true)
+    expect(timeout.wake).toBeUndefined()
+  } finally {
+    vi.useRealTimers()
+    db.db.close()
+  }
+})
+test('a stopped worker cannot requeue a background finding that arrives after cancellation', async () => {
+  const { db, h, id, job, server } = accepted()
+  const prepare = vi
+    .spyOn(ws, 'prepare')
+    .mockResolvedValue({ path: 'demo', branch: 'test', base: 'base', target: 'main', id })
+  vi.spyOn(h, 'drain').mockResolvedValue()
+  server.open = async (_cwd, _tools, write) => (write ? 'worker' : 'child')
+  server.cancelApprovals = vi.fn()
+  server.call = vi.fn(async () => ({}))
+  server.run = async (thread, _prompt, start, opts) => {
+    start!('turn')
+    if (thread === 'worker') {
+      const call = server.handlers.get(thread)!
+      await expect(call('orchestrator_background', { tasks: [] }, 'turn')).rejects.toThrow()
+      await call('orchestrator_background', { tasks: ['review'] }, 'turn')
+      await call('orchestrator_report', { state: 'waiting', summary: 'waiting' }, 'turn')
+    } else {
+      await new Promise<void>((resolve) =>
+        opts?.signal?.addEventListener('abort', () => resolve(), { once: true }),
+      )
+      server.emit('event', 'item/completed', {
+        threadId: 'child',
+        turnId: 'turn',
+        item: { type: 'agentMessage', text: 'late' },
+      })
+    }
+    return 'completed'
+  }
+  try {
+    h.busy.add(id)
+    const current = h.execute(job)
+    await vi.waitFor(() => expect(h.active.get(id)?.background).toBe(true))
+    await command(h, '/stop ' + id)
+    h.tick()
+    await current
+    expect(h.get(id).ended?.outcome).toBe('stopped')
+    expect(await command(h, '/tasks ' + id)).toContain('中断')
+    expect(h.get(id).inputs).toEqual([])
+    expect(db.list('queue')).toEqual([])
+  } finally {
+    prepare.mockRestore()
+    db.db.close()
+  }
+})
+test('all active-worker sources steer once and a late receipt preserves the inputs', async () => {
+  const { db, h, id, job, server } = accepted()
+  h.busy.add(id)
+  const active: Execution = { ref: job.ref, thread: 'worker', turn: 'old', children: new Set() }
+  h.active.set(id, active)
+  server.input = Server.prototype.input
+  let resolve!: () => void
+  server.call = vi.fn(
+    () =>
+      new Promise<void>((done) => {
+        resolve = done
+      }),
+  )
+  h.engine.note(id, 'associated report')
+  h.tick()
+  h.tick()
+  expect(server.call).toHaveBeenCalledTimes(1)
+  active.turn = undefined
+  resolve()
+  await h.steering.get(id)
+  expect(h.get(id).undelivered).toHaveLength(1)
   db.db.close()
 })

@@ -10,6 +10,11 @@ export type Execution = {
   reported?: boolean
   started?: boolean
   statusOnly?: boolean
+  background?: boolean
+  watch?: boolean
+  wake?: string
+  timedOut?: boolean
+  steerFailed?: boolean
   delegation?: { stop(): void }
 }
 type Rpc = Pick<Server, 'call' | 'cancelApprovals'>
@@ -60,6 +65,7 @@ async function child(server: Rpc, threadId: string, stop: boolean) {
 }
 
 export async function settle(server: Rpc, run: Execution) {
+  if (run.watch) await untilQuiet(server, run)
   const seen = new Set<string>()
   const failures: unknown[] = []
   // Notifications may add a descendant while another child is stopping.
@@ -78,4 +84,53 @@ export async function settle(server: Rpc, run: Execution) {
     }
   } while ([...run.children].some((id) => !seen.has(id)))
   if (failures.length) throw Error(failures.map(String).join('\n'))
+}
+
+// As in DshExecutor.workerIdle, keep the worker slot while its turn is idle
+// but jobs are still active. App Server exposes terminal liveness, not exit codes.
+export async function untilQuiet(server: Rpc, run: Execution, limitMs = 30 * 60_000) {
+  const deadline = Date.now() + limitMs
+  const observed = new Set<string>()
+  const results = new Map<string, string>()
+  while (!run.stopping) {
+    let busy = false
+    for (const threadId of [run.thread, ...run.children]) {
+      if (threadId !== run.thread) {
+        const { thread } = await server.call('thread/read', { threadId })
+        if (thread.status.type === 'active') {
+          observed.add(threadId)
+          results.delete(threadId)
+          busy = true
+        } else if (observed.has(threadId) && !results.has(threadId)) {
+          const detail = await server.call('thread/read', { threadId, includeTurns: true })
+          const last = detail.thread.turns?.at(-1)
+          const answer = last?.items?.findLast((i: { type: string }) => i.type === 'agentMessage')
+          results.set(
+            threadId,
+            JSON.stringify({ status: last?.status, answer: answer?.text?.slice(0, 1500) }),
+          )
+        }
+      }
+      const page = await server.call('thread/backgroundTerminals/list', { threadId })
+      if (page.data.length || page.nextCursor) {
+        busy = true
+        for (const item of page.data) observed.add(item.itemId)
+      }
+    }
+    if (!busy) {
+      if (observed.size)
+        run.wake =
+          (run.wake ?? '') +
+          '后台活动已结束，终端消失不代表成功，请检查结果。' +
+          JSON.stringify({ observed: [...observed], children: [...results] })
+      return
+    }
+    run.background = true
+    if (Date.now() >= deadline) {
+      run.stopping = true
+      run.timedOut = true
+      return
+    }
+    await delay(1000)
+  }
 }

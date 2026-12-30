@@ -1,4 +1,5 @@
-import { Engine, type Trigger, type Policy } from './core/index.ts'
+import { InboxEngine } from './inbox.ts'
+import { type Trigger, type Policy } from './core/index.ts'
 import { Store } from './store.ts'
 export function build(db: Store, allowed: string[] = []) {
   const policy: Policy = {
@@ -14,35 +15,38 @@ export function build(db: Store, allowed: string[] = []) {
         ? { admissible: true, strength: 'explicit', basis: { via: 'listed' } }
         : { admissible: false, reason: 'untrusted' },
   }
-  return new Engine({
-    repo: db,
-    policy: () => policy,
-    scope: {
-      scope: (t) =>
-        ['local', 'github'].includes(t.source)
-          ? { listened: true, observed: false }
-          : { listened: false, reason: 'unknown source' },
-    },
-    assessor: {
-      request: (c) => db.queue('assessment', c.triggers[0].id, c.evalId),
-      release: (id) => db.remove('queue', 'assessment:' + id),
-    },
-    executor: {
-      start: (t, a) => db.queue('launch', t.id, a.id),
-      deliver: (t, a) => db.queue('delivery', t.id, a.id),
-      stop: (t, a) => db.queue('stop', t.id, a.id),
-    },
-    outbox: {
-      send: (m) => {
-        db.set('out', m.id, m)
-        db.log(m.ticketId ?? '', m.text)
+  return new InboxEngine(
+    {
+      repo: db,
+      policy: () => policy,
+      scope: {
+        scope: (t) =>
+          ['local', 'github'].includes(t.source)
+            ? { listened: true, observed: false }
+            : { listened: false, reason: 'unknown source' },
       },
-      status: (id) => (db.get('out', id) ? 'sent' : undefined),
-      withdraw: (id) => db.remove('out', id),
+      assessor: {
+        request: (c) => db.queue('assessment', c.triggers[0].id, c.evalId),
+        release: (id) => db.remove('queue', 'assessment:' + id),
+      },
+      executor: {
+        start: (t, a) => db.queue('launch', t.id, a.id),
+        deliver: (t, a) => db.queue('delivery', t.id, a.id),
+        stop: (t, a) => db.queue('stop', t.id, a.id),
+      },
+      outbox: {
+        send: (m) => {
+          db.set('out', m.id, m)
+          db.log(m.ticketId ?? '', m.text)
+        },
+        status: (id) => (db.get('out', id) ? 'sent' : undefined),
+        withdraw: (id) => db.remove('out', id),
+      },
+      emit: (e) =>
+        db.log('ticketId' in e.data ? e.data.ticketId : '', e.type + ' ' + JSON.stringify(e.data)),
     },
-    emit: (e) =>
-      db.log('ticketId' in e.data ? e.data.ticketId : '', e.type + ' ' + JSON.stringify(e.data)),
-  })
+    db,
+  )
 }
 export function local(text: string, id: string, thread = id): Trigger {
   if (!text.trim()) throw Error('请输入任务')

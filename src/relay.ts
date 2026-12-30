@@ -119,3 +119,20 @@ export function reportRelay(
   if (report.state === 'progress' && !report.answers) return undefined
   return resultRelay(ticket, report.state, report.summary, report.answers)
 }
+const FOLLOWUP_NOTE =
+  "Its ticket's worker has it and decides; act only if the person asks to stop the work " +
+  '(orchestrator_route kind stop with this trigger_id).'
+export function followupRelay(
+  message: { trigger_id: string },
+  tickets: readonly { ticket_id: string; title: string; state: string; context?: boolean }[],
+): Relay {
+  return {
+    id: `followup:${message.trigger_id}`,
+    text: JSON.stringify({
+      kind: 'follow_up',
+      ...message,
+      delivered_to: tickets,
+      note: FOLLOWUP_NOTE,
+    }),
+  }
+}

@@ -96,6 +96,7 @@ export function observe(db: Store, ticket: string, method: string, p: Update) {
 }
 export function status(h: Host, t: Ticket) {
   if (h.db.get('unsettled', t.id)) return '待收尾 /settle'
+  if (h.active?.get(t.id)?.background && !t.ended) return '等待后台结果'
   if (h.busy.has(t.id)) return t.ended ? '收尾中' : '执行中'
   const stage = ticketStage(t)
   if (stage.stage === 'idle' && latestAssignment(t)?.report?.state === 'waiting')
