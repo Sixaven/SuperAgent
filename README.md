@@ -2,6 +2,8 @@
 
 本地多 Agent 开发工具。你在交互式终端提交需求，DeepSeek 的领域引擎管理工单，Codex App Server 负责研判和执行。默认只生成本地提交。工作区与学习服务的数据库相互独立。
 
+[源码对齐审计与开发优先级](audit/README.md) · [上游文件对照](audit/files.md)
+
 ## 启动
 
 已在 Windows、Node 22.17、Git 和 codex-cli 0.180.0-alpha.5.1 上验证。需要能从 PATH 启动 codex.exe，具备有效的 Codex 登录和 Git 提交身份。首次安装运行 `npm ci`。目前使用 Node 的实验性 TypeScript 转换与 SQLite。

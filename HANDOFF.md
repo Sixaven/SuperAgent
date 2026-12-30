@@ -2,6 +2,8 @@
 
 ## 当前成果
 
+- [源码对齐审计](audit/README.md) 对照本地 cbd54f1 和上游 8c32a9d 全部 216 个文件。新增 6 组离线探针，未调整运行逻辑。
+
 独立 TypeScript 工具以 DeepSeek 原型 8c32a9d 的 15 个原版核心文件调度 Codex App Server。入口见 [README](README.md)。基线版本 1ea6185 之后新增以下能力。
 
 - [恢复调度](src/recovery.ts) 通过 App Server 结构化错误区分瞬时故障、账户用量、上下文溢出和硬性限制。复用上游 RetryHealth、transient、assignmentInterrupted。重试和额度等待持久化，`/health` 查看。新 Worker 用 [handoff](src/handoff.ts) 保留阶段成果和问题，`/handoff 编号` 查看。
@@ -25,5 +27,7 @@
 - 上一轮 StudyAgent 基线 b767931，工单 0df92dc10764f21ccc8ec8d6cec9d40a，独立分支提交 3bdeb17 与 b5d37a9。此前在交互终端核对了该工单的历史 Agent、5 个文件的审查目录、翻页和返回。该工单在自己的 worktree 通过 394 项测试。它与当前 StudyAgent 工作区的同主题修改分开维护。本轮未合并或修改该工作区。
 
 ## 未决事项与下一步
+
+先修未点名的白名单 Issue 被视为显式请求和排队后授权复核，再补消息投递与发布恢复。修复前建议关闭全仓观察。用 `node --experimental-transform-types audit/probe.mjs` 对照审计基线。
 
 默认本地交付。未消耗真实额度至上限，实际额度恢复和上下文溢出仍需观察。旧版 App Server 缺少常规额度许可字段时等待会持续。跨工单引用、持续订阅及原生后台终端超时已用模拟事件验证。投递采用收到回执后确认，断线可能重投。新工单的退回与等待汇报还需真实模型端到端验证。真实 GitHub 联调需配置授权测试仓库、机器人身份和凭据，再核对创建 PR、审查反馈与合并状态回传。App Server 更换版本时重新运行探针，特别核对后台终端接口。
