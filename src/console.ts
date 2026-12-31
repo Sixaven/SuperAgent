@@ -219,6 +219,12 @@ export async function command(h: Host, line: string) {
       return [
         t.title,
         t.id,
+        t.ended && ['结束', t.ended.outcome, t.ended.at].join(' '),
+        ...(t.follows ?? []).map((f) =>
+          [f.thread, f.own ? '工单创建' : '关联', f.closed?.outcome ?? 'open', f.closed?.at]
+            .filter(Boolean)
+            .join(' '),
+        ),
         w?.path,
         w?.branch,
         db.get('head', t.id),

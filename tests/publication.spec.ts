@@ -181,7 +181,7 @@ test('a newer recorded head cannot be replaced by an older receipt', async () =>
 })
 
 test('REST lifecycle from creation through authorized review and merge', async () => {
-  const { h, hub, id, api, w, pr, db } = setup()
+  const { h, hub, id, api, w, pr, db, git, receipt } = setup()
   const opts = config.parse({
     delivery: 'github',
     github: { repository: 'owner/repo', account: 'bot', allowed: ['reviewer'] },
@@ -195,19 +195,18 @@ test('REST lifecycle from creation through authorized review and merge', async (
   expect(h.get(id).follows?.[0].own).toBe(true)
   const now = new Date().toISOString()
   let closed = false
+  const mergedAt = new Date(Date.now() + 1000).toISOString()
   api.mockImplementation(async (path) => {
     if (path === '/pulls/9')
-      return closed
-        ? { ...pull, state: 'closed', merged: true, merged_at: new Date().toISOString() }
-        : pull
+      return closed ? { ...pull, state: 'closed', merged: true, merged_at: mergedAt } : pull
     if (path.includes('/reviews?'))
       return [
         {
           id: 25,
           user: { login: 'reviewer' },
           submitted_at: now,
-          body: 'approved',
-          state: 'APPROVED',
+          body: 'add tests',
+          state: 'CHANGES_REQUESTED',
           commit_id: sha,
         },
       ]
@@ -221,9 +220,21 @@ test('REST lifecycle from creation through authorized review and merge', async (
   const ref = ticket.assignments[0].id
   h.engine.inputsDelivered(id, ref, ticket.undelivered)
   h.engine.inputsRead(id, ticket.undelivered)
-  h.engine.report(id, { state: 'ready', summary: 'reviewed' })
+  const next = 'b'.repeat(40)
+  db.set('head', id, next)
+  git.mockImplementation(async (_, op) => {
+    if (op === 'push') pull.head.sha = next
+    return op === 'rev-parse' ? next : 'https://github.com/owner/repo.git'
+  })
+  api.mockResolvedValueOnce([pull])
+  expect(await hub.publish(w, 'reviewed')).toBe('9')
+  bind(h, receipt())
+  expect(receipt()).toMatchObject({ phase: 'bound', pr: '9', head: next })
+  expect(git.mock.calls.filter(([, op]) => op === 'push')).toHaveLength(2)
   closed = true
   await hub.round()
+  await hub.round()
+  expect(await command(h, '/show ' + id)).toContain('github:9 工单创建 merged ' + mergedAt)
   expect(db.tickets.get(id)?.ended?.outcome).toBe('merged')
   expect(api.mock.calls.filter(([, body]) => body)).toHaveLength(1)
 })
@@ -275,3 +286,33 @@ test.each(['before', 'during', 'after'])(
     expect(h.get(id).follows).toBeUndefined()
   },
 )
+
+test('a replacement PR cannot take over a revision that lost its push response', async () => {
+  const { hub, w, git, api, pr, receipt } = setup()
+  api
+    .mockResolvedValueOnce([{ ...pr, head: { ...pr.head, sha: 'c'.repeat(40) } }])
+    .mockResolvedValueOnce([{ ...pr, number: 11 }])
+  git.mockImplementation(async (_, op) => {
+    if (op === 'push') throw Error('lost push')
+    return op === 'rev-parse' ? sha : 'https://github.com/owner/repo.git'
+  })
+  await expect(hub.publish(w, 'revision')).rejects.toThrow('lost push')
+  expect(receipt().pr).toBe('9')
+  await expect(reconcile(hub, receipt())).rejects.toThrow(/不一致/)
+  expect(receipt().phase).toBe('pushing')
+})
+
+test('missing prior open PR prevents pushing or creating a second PR', async () => {
+  const { h, hub, w, api, git, pr, id, receipt } = setup()
+  api.mockResolvedValueOnce([]).mockResolvedValueOnce(pr).mockResolvedValueOnce([])
+  await hub.publish(w, 'initial')
+  bind(h, receipt())
+  const next = 'b'.repeat(40)
+  h.db.set('head', id, next)
+  git.mockImplementation(async (_, op) =>
+    op === 'rev-parse' ? next : 'https://github.com/owner/repo.git',
+  )
+  await expect(hub.publish(w, 'revision')).rejects.toThrow(/禁止另建/)
+  expect(git.mock.calls.filter(([, op]) => op === 'push')).toHaveLength(1)
+  expect(api.mock.calls.filter(([, body]) => body)).toHaveLength(1)
+})

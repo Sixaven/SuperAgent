@@ -124,8 +124,18 @@ export async function publish(hub: Github, w: Workspace, summary: string) {
     target: w.target,
     phase: 'pushing',
   }
+  // A still-open owned follow must be reconciled before changing its branch.
+  if (
+    !pending &&
+    old?.pr &&
+    t.follows?.some((f) => f.own && !f.closed && f.thread === 'github:' + old.pr)
+  )
+    p.pr = old.pr
   const previous = await lookup(hub, p)
+  if (p.pr && !previous) throw Error('已绑定的 PR 不可见，禁止另建')
   if (previous?.head.sha === head) return confirm(hub, p, previous)
+  // Pin a matched PR before pushing a revision so a replacement cannot inherit its receipt.
+  if (previous) p.pr = String(previous.number)
   if (pending) {
     if (previous || p.phase === 'creating' || p.phase === 'confirmed')
       throw Error('等待远端 PR 对账，禁止重复发布')
@@ -179,6 +189,7 @@ export async function reconcile(hub: Github, p: Publication) {
   if (p.phase === 'bound') return
   const pr = await lookup(hub, p)
   if (!pr) {
+    if (p.pr) throw Error('已绑定的 PR 不可见，禁止另建')
     if (p.phase === 'pushing' || p.phase === 'pushed') await verifyBranch(hub, p)
     throw Error('未找到已发布的 PR，请先人工核对')
   }
