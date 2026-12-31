@@ -93,6 +93,7 @@ test('lost creation response, database reopen, one review, two actual pushes and
       },
       base: { ref: 'main' },
     })
+    let beforeCreate: string | undefined
     vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
       const request = new URL(url)
       expect(request.origin).toBe('https://api.github.com')
@@ -110,7 +111,13 @@ test('lost creation response, database reopen, one review, two actual pushes and
       expect(options.method).toBe('GET')
       if (route === '/pulls') {
         expect(request.searchParams.get('head')).toBe('fixture:' + w.branch)
-        return Response.json(posts ? [await pull()] : [])
+        expect(options.cache).toBe('no-store')
+        expect(request.searchParams.get('state')).toBe('all')
+        if (!posts) beforeCreate = url
+        // Simulate the stale empty response seen after creating PR #1.
+        if (url === beforeCreate) return Response.json([])
+        expect(Number(request.searchParams.get('per_page'))).toBeGreaterThanOrEqual(2)
+        return Response.json([await pull()])
       }
       if (route === '/pulls/19') return Response.json(await pull())
       if (route === '/pulls/19/reviews')

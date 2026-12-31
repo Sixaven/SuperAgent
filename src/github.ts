@@ -61,6 +61,7 @@ export class Github {
     const res = await fetch('https://api.github.com/repos/' + this.cfg.repository + path, {
       method: body ? 'POST' : 'GET',
       redirect: 'error',
+      cache: 'no-store',
       headers: {
         Authorization: 'Bearer ' + this.token,
         Accept: raw ? 'application/vnd.github.raw' : 'application/vnd.github+json',
