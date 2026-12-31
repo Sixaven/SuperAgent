@@ -2,7 +2,7 @@
 import { test, expect, afterEach } from 'vitest'
 import { Store } from '../src/store.ts'
 import { build, local } from '../src/engine.ts'
-import { applyBatch, names } from '../src/routing.ts'
+import { applyBatch, applyLegacy, names } from '../src/routing.ts'
 import { workerResource, ack, workerRead, unrelated } from '../src/resources.ts'
 import { RoutingContext } from '../src/context.ts'
 const databases: Store[] = []
@@ -84,4 +84,48 @@ test('Chinese quotes count segmented words, context subscription can be dropped'
   const ctx = new RoutingContext(db)
   expect(() => ctx.stage(id, text)).toThrow()
   expect(() => ctx.stage(id, '教师教材')).not.toThrow()
+})
+
+test.each(['attach', 'stop'])(
+  'rejects a stale %s after a manual retry in both tool versions',
+  (kind) => {
+    const { db, e, offer, decide, start } = fixture()
+    const id = start('a')
+    e.assignmentStarted(id, db.tickets.get(id)!.assignments[0].id)
+    e.report(id, { state: 'failed', summary: 'offline' })
+    const card = offer('b', kind + ' ' + id)
+    e.retryTicket(id)
+    const item = { kind, trigger_id: 'b', ticket_id: id }
+    expect(decide([card], [item])).toMatchObject({
+      decided: false,
+      results: [{ ok: false, error: expect.stringContaining('状态已变化') }],
+    })
+    expect(() =>
+      applyLegacy(e, card, { kind, target: id, reason: 'user request' }, db, () => {}),
+    ).toThrow(/状态已变化/)
+    expect(db.tickets.get(id)?.ended).toBeUndefined()
+    expect(e.candidate('b')?.evalId).toBe(card.evalId)
+  },
+)
+test('a concurrent stop invalidates the card and a new stop on an ended ticket reports ignore', () => {
+  const { db, e, offer, decide, start } = fixture()
+  const id = start('a')
+  const card = offer('b', 'stop ' + id)
+  const item = { kind: 'stop', trigger_id: 'b', ticket_id: id }
+  e.stopTicket(id, 'earlier')
+  expect(decide([card], [item]).decided).toBe(false)
+  expect(decide([e.candidate('b')!], [item])).toMatchObject({
+    decided: true,
+    results: [{ ok: false, decision: 'ignore', reason: expect.any(String) }],
+  })
+  expect(db.tickets.get(id)?.ended?.reason).toBe('earlier')
+})
+test('legacy attachment cannot bypass the upstream note limit', () => {
+  const { db, e, offer, start } = fixture()
+  const id = start('a')
+  const card = offer('b', 'attach ' + id)
+  expect(() =>
+    applyLegacy(e, card, { kind: 'attach', target: id, reason: 'word '.repeat(31) }, db, () => {}),
+  ).toThrow(/note/)
+  expect(e.candidate('b')?.evalId).toBe(card.evalId)
 })

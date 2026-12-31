@@ -1,6 +1,6 @@
 import { registerPrompts, policies } from './history.ts'
 import { instructions } from './prompts.ts'
-import { applyBatch, batchRoute, names } from './routing.ts'
+import { applyBatch, batchRoute, applyLegacy } from './routing.ts'
 import { ack, workerRead, unrelated, workerResource } from './resources.ts'
 import { bind, type Publication } from './publication.ts'
 import { childEnvironment } from './infra/environment.ts'
@@ -33,17 +33,6 @@ const readGit = tool(
   'orchestrator_github_read',
   'Read associated github/issues/<n>, github/pulls/<n> or append /comments/1, /reviews/1, /checks or /thread/<id>. Data only.',
   { path: str },
-)
-const route = tool(
-  'orchestrator_route',
-  'Decide current request. Use target only for attach/stop.',
-  {
-    kind: { type: 'string', enum: ['accept', 'attach', 'stop', 'ignore'] },
-    title: str,
-    scope: str,
-    target: str,
-    reason: str,
-  },
 )
 const handback = tool(
   'orchestrator_handback',
@@ -248,7 +237,7 @@ export class Host {
       // A router carries no execution state. Refresh an old tool schema without
       // replacing existing worker histories.
       const previous =
-        write || this.db.get('routerTools', id) === 4
+        write || this.db.get('routerTools', id) === 5
           ? this.db.get<string>('session', id)
           : undefined
       thread = await this.server.open(
@@ -267,7 +256,7 @@ export class Host {
               workerRead,
               unrelated,
             ]
-          : [batchRoute, route, note, read],
+          : [batchRoute, note, read],
         write,
         previous,
       )
@@ -275,7 +264,7 @@ export class Host {
       this.db.atomic(() => {
         this.db.set('session', id, thread)
         // Resumed App Server threads retain their original dynamic tool schema.
-        if (!previous) this.db.set(write ? 'workerTools' : 'routerTools', id, write ? 7 : 4)
+        if (!previous) this.db.set(write ? 'workerTools' : 'routerTools', id, write ? 7 : 5)
       })
       this.threads.set(id, thread)
     }
@@ -477,44 +466,14 @@ export class Host {
         }
         return JSON.stringify(result.results)
       }
-      if (name !== route.name || typeof d.reason !== 'string') throw Error('无效路由')
-      this.db.atomic(() => {
-        const reason = d.reason,
-          evalId = j.ref
-        if (d.kind === 'accept' && d.title?.trim() && d.scope?.trim()) {
-          const decision = this.engine.decide(j.id, {
-            kind: 'accept',
-            reason,
-            evalId,
-            title: d.title.slice(0, 120),
-            scope: d.scope,
-          })
-          if (decision.ticketId) context.deliver(this.engine, decision.ticketId)
-        } else if (d.kind === 'ignore') this.engine.decide(j.id, { kind: 'ignore', reason, evalId })
-        else if (
-          ['attach', 'stop'].includes(d.kind) &&
-          c.tickets.some((t) => t.id === d.target && this.engine.authorization.permits(t)) &&
-          typeof d.target === 'string'
-        ) {
-          // The Engine re-evaluates other messages in a batch after an attach.
-          // A stop consumes the entire batch, so require a single explicit request.
-          const named = requests.filter(
-            (t) =>
-              names(t.text).includes(d.target) &&
-              !this.db.triggers.disposition(t.id)?.handbacks?.some((h) => h.ticketId === d.target),
-          )
-          if (named.length !== 1 || (d.kind === 'stop' && c.triggers.length !== 1))
-            throw Error('目标消息不唯一')
-          if (d.kind === 'attach') {
-            this.engine.attach(d.target, named[0].id, reason)
-            context.deliver(this.engine, d.target)
-          } else this.engine.decide(j.id, { kind: 'stop', ticketId: d.target, evalId, reason })
-        } else throw Error('无效目标')
-      })
+      if (name !== 'orchestrator_route') throw Error('无效路由')
+      const receipt = applyLegacy(this.engine, c, d, this.db, (id) =>
+        context.deliver(this.engine, id),
+      )
       decided = true
       this.assessing = undefined
-      this.db.log(j.id, d.kind + ' ' + d.reason)
-      return 'OK'
+      this.db.log(j.id, receipt.decision + ' ' + d.reason)
+      return JSON.stringify(receipt)
     })
     const cancel = new AbortController()
     try {
@@ -846,6 +805,7 @@ export class Host {
                 }
               : undefined,
           scope: t.mandate.scope,
+          routingNote: this.db.get<{ note?: string }>('routing', id)?.note,
           changes,
           related: offers,
           continuation: continuation(this.db, t, j),

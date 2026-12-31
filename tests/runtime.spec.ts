@@ -73,6 +73,7 @@ test('publication reconciles an existing PR and refuses a mismatched remote', as
         state: 'open',
         base: { ref: 'main' },
         number: 11,
+        user: { login: 'dev' },
         head: { ref: 'superagent/test', sha: 'a'.repeat(40), repo: { full_name: 'sample/demo' } },
         html_url: 'mock',
       },
@@ -155,6 +156,7 @@ test('PR publication retries after lost create response without a second POST', 
       ? [
           {
             number: 13,
+            user: { login: 'dev' },
             head: {
               ref: 'superagent/job',
               sha: 'a'.repeat(40),
@@ -491,7 +493,7 @@ test('router quotes a worker result, and context subscriptions do not acquire th
     expect(h.inputs(t, t.undelivered)).toContainEqual(
       expect.objectContaining({ text: 'discussion', context: true, canHandback: false }),
     )
-    expect(t.mandate.scope).toBe('new scope')
+    expect(t.mandate.scope).toBe('follow-on change')
     h.engine.report(t.id, { state: 'ready', summary: 'closed' })
     h.engine.receive(local('another', 'later', 'original'))
     expect(h.get(t.id).ended).toBeTruthy()
@@ -1238,5 +1240,68 @@ test('SQLite reopen preserves the checkpoint and pending person input across a h
     const next = fixture()
     next.db.db.close()
     return next.server
+  }
+})
+
+test('router upgrades to batch-only registration and keeps the routing note separate from the mandate', async () => {
+  const { db, h, server } = fixture()
+  const prepare = vi.spyOn(ws, 'prepare')
+  vi.spyOn(h, 'drain').mockResolvedValue()
+  try {
+    db.set('session', 'main', 'old')
+    db.set('routerTools', 'main', 4)
+    h.engine.receive(local('original constraint', 'input'))
+    h.engine.evaluateDue()
+    server.open = async (_, tools, write, previous) => {
+      if (write) return 'worker'
+      expect(previous).toBeUndefined()
+      const names = tools.map((t) => (t as { name: string }).name)
+      expect(names).toContain('orchestrator_route_batch')
+      expect(names).not.toContain('orchestrator_route')
+      return 'router'
+    }
+    server.run = async (thread, prompt, start) => {
+      start!('t')
+      const call = server.handlers.get(thread)!
+      if (thread === 'router') {
+        const receipt = await call(
+          'orchestrator_route_batch',
+          {
+            decisions: [
+              {
+                kind: 'accept',
+                title: 'change',
+                trigger_id: 'input',
+                worktree_name: 'small-change',
+                acknowledgement: 'update',
+                note: 'prior evidence',
+              },
+            ],
+          },
+          't',
+        )
+        expect(JSON.parse(receipt)).toMatchObject([{ ok: true, decision: 'accept' }])
+      } else {
+        expect(prompt).toContain('"routingNote":"prior evidence"')
+        expect(prompt).toContain('"scope":"original constraint"')
+        await call('orchestrator_report', { state: 'waiting', summary: 'pending' }, 't')
+      }
+      return 'completed'
+    }
+    await h.assess(db.list<Job>('queue')[0])
+    expect(db.get('routerTools', 'main')).toBe(5)
+    const [job] = db.list<Job>('queue')
+    prepare.mockResolvedValue({
+      path: 'demo',
+      id: job.id,
+      base: 'base',
+      branch: 'test',
+      target: 'main',
+    })
+    await h.execute(job)
+    expect(h.get(job.id).mandate.scope).toBe('original constraint')
+  } finally {
+    prepare.mockRestore()
+    db.db.close()
   }
 })

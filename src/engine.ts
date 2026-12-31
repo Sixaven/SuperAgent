@@ -11,7 +11,8 @@ export function build(db: Store, options: Configuration = { delivery: 'local' })
     {
       repo: db,
       prepareTicket: (ticket, outcome) => {
-        if (outcome.name) db.set('routing', ticket.id, { name: outcome.name })
+        if (outcome.name || outcome.note)
+          db.set('routing', ticket.id, { name: outcome.name, note: outcome.note })
         return ticket
       },
       policy: () => authorization.policy,
