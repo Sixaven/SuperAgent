@@ -103,6 +103,7 @@ async function daemon() {
   }
   const h = new Host(db, repo, workspaceRoot, settings)
   const github = settings.github ? new Github(h, settings.github, token) : undefined
+  h.github = github
   if (github) {
     h.publish = settings.delivery === 'github' ? github.publish.bind(github) : undefined
     h.reconcile = (p) => reconcile(github, p)

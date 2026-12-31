@@ -8,6 +8,7 @@
       "your-github-login"
     ],
     "pollSeconds": 60,
+    "notifications": false,
     "observeIssues": false,
     "observePulls": false,
     "observeComments": false,

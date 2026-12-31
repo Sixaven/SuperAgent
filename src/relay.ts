@@ -2,15 +2,8 @@
 // src/sources/github-pull.ts, src/app/cards.ts and src/app/notices.ts.
 // Only the imports and formatting are adapted to the standalone host.
 import { key, latestReport, ticketStage, type Ticket, type WorkerReport } from './core/index.ts'
-import { SOURCE } from './sources/github-trigger.ts'
-const pullNumber = (thread: string): number | undefined =>
-  thread.startsWith(`${SOURCE}:`) ? Number(thread.slice(SOURCE.length + 1)) : undefined
-export const pullsOf = (ticket: Pick<Ticket, 'follows'>, open = false): number[] =>
-  (ticket.follows ?? [])
-    .filter((item) => !open || !item.closed)
-    .flatMap((item) => pullNumber(item.thread) ?? [])
-export const pullOf = (ticket: Pick<Ticket, 'follows'>): number | undefined =>
-  pullsOf(ticket, true).at(-1) ?? pullsOf(ticket).at(-1)
+import { pullOf, pullsOf } from './sources/github-pull.ts'
+export { pullOf, pullsOf }
 
 export function preview(text: string): string {
   return text.replace(/\s+/g, ' ').slice(0, 160)

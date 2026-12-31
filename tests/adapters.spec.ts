@@ -78,7 +78,15 @@ test('GitHub filters authors, deduplicates, respects switches and follows merge'
   expect(db.tickets.open()).toHaveLength(1)
   github.cfg.observeIssues = false
   api.mockImplementation(async (path) =>
-    path === '/pulls/9' ? { state: 'closed', merged: true } : [],
+    path === '/pulls/9'
+      ? {
+          state: 'closed',
+          merged: true,
+          html_url: 'https://github.com/example/repo/pull/9',
+          user: { login: 'helper' },
+          head: { ref: 'agent', sha: 'abc' },
+        }
+      : [],
   )
   await github.round()
   expect(api.mock.calls.some(([path]) => path.startsWith('/issues/3/comments'))).toBe(true)
@@ -93,7 +101,7 @@ test('GitHub network failure backs off without moving cursor', async () => {
   const api = vi.spyOn(github, 'api').mockRejectedValue(Error('offline'))
   await github.poll()
   await github.poll()
-  expect(api).toHaveBeenCalledTimes(1)
+  expect(api).toHaveBeenCalledTimes(2)
   expect(db.get('github', 'cursor')).toBe('2026-01-01T00:00:00.000Z')
   db.db.close()
 })
@@ -120,7 +128,7 @@ test('parallel worktrees isolate files, merge requires a clean target and exact 
     rmSync(dir, { recursive: true, force: true })
   }
 }, 30000)
-test('checks paginate, only new failures wake the same ticket, and partial responses roll back', async () => {
+test('checks paginate, only changes after the baseline wake the same ticket, and partial responses roll back', async () => {
   const { github, db, engine } = setup()
   const pr = {
     number: 42,
@@ -130,22 +138,27 @@ test('checks paginate, only new failures wake the same ticket, and partial respo
   const api = vi.spyOn(github, 'api')
   const first = Array.from({ length: 100 }, (_, i) => ({
     id: i + 1,
+    name: 'test' + (i + 1),
     status: 'completed',
     conclusion: 'success',
   }))
-  const last = [{ id: 101, status: 'completed', conclusion: 'failure' }]
-  api.mockImplementation(async (path) => ({ check_runs: path.endsWith('&page=2') ? last : first }))
+  const last = [{ id: 101, name: 'test101', status: 'completed', conclusion: 'failure' }]
+  api.mockImplementation(async (path) =>
+    path.includes('/statuses?') ? [] : { check_runs: path.endsWith('&page=2') ? last : first },
+  )
   const receive = vi.spyOn(engine, 'receive')
+  await github.checks('abc', pr)
+  expect(receive).not.toHaveBeenCalled()
+  first[1].conclusion = 'neutral'
   await github.checks('abc', pr)
   expect(receive).toHaveBeenCalledTimes(1)
   expect(receive.mock.calls[0][0].text).toContain('101')
-  first[1].conclusion = 'neutral'
   await github.checks('abc', pr)
   expect(receive).toHaveBeenCalledTimes(1)
   const previous = db.get('github', 'ci:pr:42')
   api.mockResolvedValueOnce({ check_runs: first }).mockRejectedValueOnce(Error('offline'))
   await expect(github.checks('abc', pr)).rejects.toThrow('offline')
-  expect(db.get('github', 'ci:pr:42')).toBe(previous)
+  expect(db.get('github', 'ci:pr:42')).toEqual(previous)
   first[2].conclusion = 'timed_out'
   await github.checks('abc', pr)
   expect(receive).toHaveBeenCalledTimes(2)

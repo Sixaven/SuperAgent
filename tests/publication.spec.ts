@@ -178,3 +178,51 @@ test('a newer recorded head cannot be replaced by an older receipt', async () =>
   await expect(command(h, '/reconcile ' + id)).rejects.toThrow(/已改变/)
   expect(receipt().phase).toBe('confirmed')
 })
+
+test('REST lifecycle from creation through authorized review and merge', async () => {
+  const { h, hub, id, api, w, pr, db } = setup()
+  const opts = config.parse({
+    delivery: 'github',
+    github: { repository: 'owner/repo', account: 'bot', allowed: ['reviewer'] },
+  })
+  h.engine.authorization.update(opts)
+  hub.cfg = opts.github!
+  const pull = { ...pr, html_url: 'https://github.com/owner/repo/pull/9', user: { login: 'bot' } }
+  api.mockResolvedValueOnce([]).mockResolvedValueOnce(pull).mockResolvedValueOnce([pull])
+  await hub.publish(w, 'done')
+  await h.init()
+  expect(h.get(id).follows?.[0].own).toBe(true)
+  const now = new Date().toISOString()
+  let closed = false
+  api.mockImplementation(async (path) => {
+    if (path === '/pulls/9')
+      return closed
+        ? { ...pull, state: 'closed', merged: true, merged_at: new Date().toISOString() }
+        : pull
+    if (path.includes('/reviews?'))
+      return [
+        {
+          id: 25,
+          user: { login: 'reviewer' },
+          submitted_at: now,
+          body: 'approved',
+          state: 'APPROVED',
+          commit_id: sha,
+        },
+      ]
+    if (path.includes('/check-runs')) return { check_runs: [] }
+    return []
+  })
+  await hub.round()
+  await hub.round()
+  const ticket = h.get(id)
+  expect(ticket.undelivered).toHaveLength(1)
+  const ref = ticket.assignments[0].id
+  h.engine.inputsDelivered(id, ref, ticket.undelivered)
+  h.engine.inputsRead(id, ticket.undelivered)
+  h.engine.report(id, { state: 'ready', summary: 'reviewed' })
+  closed = true
+  await hub.round()
+  expect(db.tickets.get(id)?.ended?.outcome).toBe('merged')
+  expect(api.mock.calls.filter(([, body]) => body)).toHaveLength(1)
+})

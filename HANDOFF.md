@@ -2,6 +2,8 @@
 
 ## 当前成果
 
+- P1.1 已接入原版 poll、github-pull、github-read 和 GitHub 读取测试，原样文件 32 项。按流保存游标和失败退避，认领及合并时间回传、CI 快照去重已离线验证。没有真实仓库凭据，真实外部联调仍待验证。
+
 - P0.2 原样引入 Effects 和 HealthBoard，接入 [Codex 投递](src/delivery.ts)、[本地发件箱](src/outbox.ts) 及 [GitHub 发布对账](src/publication.ts)。使用 `/health`、`/inbox`、`/publication` 和 `/reconcile`，显式继续发布的限制见 [README](README.md#发布中断与对账)。
 
 - P0.1 已接入原版 admission、policy、limits。[授权适配](src/authorization.ts) 管理版本、工单复核和发布授权。终端 `/policy` 查看，`/reload` 读取配置。默认只观察推断候选，未开启自动接单。撤权会停止工单。旧工单的升级规则见 [README](README.md#准入撤权与配置重载)。
@@ -32,6 +34,6 @@
 
 ## 未决事项与下一步
 
-`node --experimental-transform-types audit/probe.mjs` 已复核 A 为 inferred、B 为 false。下一步 P1.1 处理 C、D 的 GitHub 评论分类、轮询、PR 归属与生命周期。E、F 归 P1.2。本轮 GitHub 发布仅模拟，未操作目标远端仓库或 StudyAgent。
+`node --experimental-transform-types audit/probe.mjs` 已复核 A 为 inferred、B 为 false。C、D 已回归验证，下一步 P1.2。E、F 归 P1.2。本轮 GitHub 发布仅模拟，未操作目标远端仓库或 StudyAgent。
 
 默认本地交付。未消耗真实额度至上限，实际额度恢复和上下文溢出仍需观察。旧版 App Server 缺少常规额度许可字段时等待会持续。跨工单引用、持续订阅及原生后台终端超时已用模拟事件验证。原始通知的历史核对依赖当前 Codex rollout 格式，升级后重跑投递探针。新工单的退回与等待汇报还需真实模型端到端验证。真实 GitHub 联调需配置授权测试仓库、机器人身份和凭据，再核对创建 PR、审查反馈与合并状态回传。App Server 更换版本时重新运行探针，特别核对后台终端接口。

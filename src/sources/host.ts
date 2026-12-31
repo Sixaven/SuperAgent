@@ -16,3 +16,22 @@ export type Health = {
   code?: HealthCode
   values?: Record<string, string>
 }
+
+import type { Deployment } from '../deployment.ts'
+import type { Commands } from '../infra/commands.ts'
+import type { EngineForSources, Ticket, Thread, ThreadFact, Trigger } from '../core/index.ts'
+export interface SourceContext {
+  deployment: Deployment
+  commands: Commands
+  atomic<T>(work: () => T): T
+  tickets: Pick<EngineForSources, 'threadClosed' | 'bindThread'> & {
+    get(id: string): Ticket | undefined
+    open(): Ticket[]
+  }
+  triggers: { get(id: string): Trigger | undefined }
+  threads: {
+    subscribed(source: string): Thread[]
+    patch(key: string, meta: Record<string, unknown>): void
+    describe(key: string, data: { facts: Record<string, ThreadFact | null> }): void
+  }
+}

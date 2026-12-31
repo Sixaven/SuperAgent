@@ -98,6 +98,11 @@ try {
     'robot',
   )
   const prId = accept(h.engine, pr)
+  h.github=hub
+  hub.api=async()=>({state:'open',user:issue.user,head:{sha:'abc',ref:'topic'},html_url:'https://example.invalid/pull/10'})
+  await command(h,'/claim '+prId+' 10')
+  h.engine.assignmentStarted(prId,h.get(prId).assignments[0].id)
+  h.engine.report(prId,{state:'ready',summary:'done'})
   h.engine.threadClosed({ source: 'github', id: '10' }, 'merged', new Date().toISOString())
   console.log('D', {
     prFollows: h.get(prId).follows ?? [],

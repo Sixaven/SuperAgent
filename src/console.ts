@@ -9,6 +9,7 @@ import { local } from './engine.ts'
 import { git, merge, type Workspace } from './workspace.ts'
 import { randomUUID } from 'node:crypto'
 export const help = [
+  '  /github 资源路径 只读查询                 /claim 工单编号 PR编号 认领 PR',
   '  /resume-publish 编号 完整提交哈希  核对已有推送后继续创建 PR',
   '  /publication 编号 查看发布记录           /reconcile 编号 核对 PR',
   '  /policy 查看策略版本                     /reload 重新加载授权与交付配置',
@@ -39,6 +40,12 @@ export async function command(h: Host, line: string) {
     h.reload()
   }
   if (cmd === '/policy' || cmd === '/reload') return h.engine.authorization.describe()
+  if (cmd === '/github' || cmd === '/claim') {
+    if (!h.github) throw Error('未启用 GitHub')
+    const { claim, inspect } = await import('./sources/bridge.ts')
+    if (cmd === '/github') return inspect(h.github, id)
+    return claim(h.github, h.get(id).id, Number(parts[0]))
+  }
   if (cmd === '/help') return help
   if (cmd === '/health') return h.recovery.health() + '\n投递 ' + JSON.stringify(db.board.all)
   if (cmd === '/inbox')

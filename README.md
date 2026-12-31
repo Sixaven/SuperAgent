@@ -88,8 +88,15 @@ npm start
 
 - delivery 选择 local 或 github。选择 github 后，Worker 报告就绪且产生提交时，后台会推送 origin 的开发分支并创建或复用 PR。不会执行远程合并。配置 github 同时开启轮询，首轮从启动时间附近开始。
 - 默认每 60 秒跟进已有 PR 的评论、审查、检查和合并状态。trackComments、trackReviews、trackChecks 可以分别关闭。observeIssues、observePulls、observeComments、observeCi 按需扩大到整个仓库。CI 失败会作为已有工单的上下文；默认分支 CI 记录事件，不独立授予开发权限。
-- 仅支持 github.com。Checks 每页读取 100 项，分页失败时保留上一份快照。相同提交上已知的失败项不会因其他检查变化重复派发。推送前要求 origin 仅有一个推送地址且与配置匹配。API 限流或网络中断时延迟重试。使用相同工单分支核对已存在的 PR，外部操作与 SQLite 不能跨系统原子提交。断网后应通过 /log 和远程仓库核对。
+- 仅支持 github.com。Checks 每页读取 100 项，分页失败时保留上一份快照。PR 首次观测只记录基线，之后检查或提交状态快照变化时发送一次更新。默认分支只在失败集合变化或完全恢复时通知。推送前要求 origin 仅有一个推送地址且与配置匹配。API 限流或网络中断时延迟重试。使用相同工单分支核对已存在的 PR，外部操作与 SQLite 不能跨系统原子提交。断网后应通过 /log 和远程仓库核对。
 - 这是本机个人开发工具。Agent 可以在工作区执行目标仓库命令。仅对可信代码使用。通过委派工具创建的子线程使用只读沙箱，模型原生派生的其他线程仍依赖其自身权限配置，工作树隔离以工单为单位。默认策略只接收明确授权的开发请求，不自动认领陌生人消息。
+
+### GitHub 来源与认领
+
+可选 `github.notifications` 读取当前仓库的用户通知，不改变已读状态。默认关闭。全仓观察与各订阅线程独立保存游标，回看 5 秒，按确定性事件 ID 去重。无活跃工单的订阅保留最近 14 天。单页失败只阻塞对应流，限流时整体遵守服务端时间。
+
+- `/claim 工单编号 PR编号` 显式认领来源 PR 或机器人在该工单分支创建的 PR。只允许一个活跃所有者，使用远端合并或关闭时间。新 Worker 可调用 `orchestrator_claim_pr`。仅关注上下文不会获得 PR 归属。
+- `/github github/issues/7/comments/1`、`/github github/pulls/9/checks`、`/github github/pulls/9/thread/123` 可读讨论、CI 和行内审查。终端另支持 `github/file/README.md` 和 `github/directory/src`。Worker 只能读取其已订阅讨论。外部信息只作参考。
 
 ### 准入、撤权与配置重载
 

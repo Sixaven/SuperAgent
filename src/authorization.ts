@@ -55,6 +55,7 @@ function compile(options: Configuration) {
     ),
     repository: g.repository,
     account: g.account,
+    notifications: g.notifications,
     observeIssues: g.observeIssues,
     observePulls: g.observePulls,
     observeComments: g.observeComments,
