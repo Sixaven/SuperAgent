@@ -1,3 +1,4 @@
+import { agentPull, pullsOf } from './sources/github-pull.ts'
 import { latestAssignment } from './core/index.ts'
 import { git, type Workspace } from './workspace.ts'
 import type { Github } from './github.ts'
@@ -28,7 +29,21 @@ function current(h: Host, p: Publication) {
     throw Error('GitHub 发布授权失效')
   return t
 }
-function verify(p: Publication, pr: any, exact = true) {
+function exclusive(h: Host, p: Publication, number: number) {
+  if (
+    h.db.tickets.open().some((other) => other.id !== p.id && pullsOf(other, true).includes(number))
+  )
+    throw Error('PR 已归属其他工单')
+}
+function verify(hub: Github, p: Publication, pr: any, exact = true) {
+  if (
+    typeof pr?.user?.login !== 'string' ||
+    typeof pr?.head?.repo?.full_name !== 'string' ||
+    !agentPull(pr, { repository: p.repository, github: { login: hub.cfg.account } })
+  )
+    throw Error('PR 作者或仓库不符')
+  exclusive(hub.host, p, pr.number)
+
   if (
     pr?.state !== 'open' ||
     pr.base?.ref !== p.target ||
@@ -48,7 +63,7 @@ async function lookup(hub: Github, p: Publication) {
   const rows = await hub.api('/pulls?state=all&head=' + encodeURIComponent(owner + ':' + p.branch))
   if (!Array.isArray(rows) || rows.length > 1) throw Error('PR 归属不唯一')
   current(hub.host, p)
-  if (rows.length) verify(p, rows[0], false)
+  if (rows.length) verify(hub, p, rows[0], false)
   return rows[0]
 }
 function save(h: Host, p: Publication, phase: Publication['phase']) {
@@ -56,8 +71,9 @@ function save(h: Host, p: Publication, phase: Publication['phase']) {
   h.db.set('publication', p.id, p)
   h.db.log(p.id, ['GitHub', phase, p.head, p.pr].join(' '))
 }
-function confirm(h: Host, p: Publication, pr: any) {
-  verify(p, pr)
+function confirm(hub: Github, p: Publication, pr: any) {
+  const h = hub.host
+  verify(hub, p, pr)
   current(h, p)
   p.pr = String(pr.number)
   save(h, p, 'confirmed')
@@ -109,7 +125,7 @@ export async function publish(hub: Github, w: Workspace, summary: string) {
     phase: 'pushing',
   }
   const previous = await lookup(hub, p)
-  if (previous?.head.sha === head) return confirm(h, p, previous)
+  if (previous?.head.sha === head) return confirm(hub, p, previous)
   if (pending) {
     if (previous || p.phase === 'creating' || p.phase === 'confirmed')
       throw Error('等待远端 PR 对账，禁止重复发布')
@@ -121,7 +137,7 @@ export async function publish(hub: Github, w: Workspace, summary: string) {
     save(h, p, 'pushed')
   }
   if (current(h, p).undelivered.length) throw Error('有新输入，暂停发布')
-  if (previous) return confirm(h, p, await hub.api('/pulls/' + previous.number))
+  if (previous) return confirm(hub, p, await hub.api('/pulls/' + previous.number))
   save(h, p, 'creating')
   const pr = await hub.api('/pulls', {
     title: t.title,
@@ -129,7 +145,7 @@ export async function publish(hub: Github, w: Workspace, summary: string) {
     head: p.branch,
     base: p.target,
   })
-  return confirm(h, p, pr)
+  return confirm(hub, p, pr)
 }
 async function verifyBranch(hub: Github, p: Publication) {
   const remote = await hub.api(
@@ -148,16 +164,7 @@ export function bind(h: Host, p: Publication) {
     if (receipt.phase === 'bound') return
     const t = current(h, p)
     if (!p.pr || p.phase !== 'confirmed') throw Error('缺少 PR 回执')
-    if (
-      h.db.tickets
-        .open()
-        .some(
-          (other) =>
-            other.id !== p.id &&
-            other.follows?.some((f) => f.own && !f.closed && f.thread === 'github:' + p.pr),
-        )
-    )
-      throw Error('PR 已归属其他工单')
+    exclusive(h, p, Number(p.pr))
     h.engine.bindThread(p.id, { source: 'github', id: p.pr }, true)
     if (t.undelivered.length) h.db.queue('delivery', p.id, p.ref)
     else h.engine.report(p.id, { state: 'ready', summary: p.summary, question: null })
@@ -175,6 +182,6 @@ export async function reconcile(hub: Github, p: Publication) {
     if (p.phase === 'pushing' || p.phase === 'pushed') await verifyBranch(hub, p)
     throw Error('未找到已发布的 PR，请先人工核对')
   }
-  confirm(hub.host, p, pr)
+  confirm(hub, p, pr)
   bind(hub.host, p)
 }

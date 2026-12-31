@@ -199,3 +199,90 @@ test('default branch CI retains failure while pending and emits a single recover
   }
   expect(db.list<Trigger>('trigger').map((t) => t.meta.revision)).toEqual([1, 2])
 })
+
+test.each(['subscription', 'notification', 'repository'])(
+  'a %s comment resumes a closed ticket with its reopened PR bound before its worker runs',
+  async (via) => {
+    const { h, api, pr, hub, source, comment, db } = fixture({
+      notifications: via === 'notification',
+      observeComments: via === 'repository',
+      trackComments: via !== 'repository',
+    })
+    const id = source()
+    api.mockResolvedValue(pr)
+    await claim(hub, id, 3)
+    h.engine.report(id, { state: 'ready', summary: 'done' })
+    h.engine.threadClosed({ source: 'github', id: '3' }, 'closed', new Date().toISOString())
+    expect(h.get(id).ended?.outcome).toBe('closed')
+    let send = false
+    let checked = false
+    api.mockImplementation(async (path) => {
+      if (h.get(id).assignments.length === 2) {
+        checked = true
+        expect(h.get(id).follows?.[0].closed).toBeUndefined()
+      }
+      if (path === '/pulls/3') return pr
+      if (path === '/issues/3') return { ...pr, created_at: '2020-01-01T00:00:00Z' }
+      if (path.startsWith('/notifications'))
+        return [
+          { subject: { type: 'PullRequest', url: 'https://api.github.com/repos/a/b/pulls/3' } },
+        ]
+      if (
+        path.startsWith(via === 'repository' ? '/issues/comments?' : '/issues/3/comments?') &&
+        send
+      )
+        return [comment(80, 3)]
+      return []
+    })
+    await hub.round()
+    expect(h.get(id).ended?.outcome).toBe('closed')
+    send = true
+    await hub.round()
+    const resumed = h.get(id)
+    expect(resumed.assignments).toHaveLength(2)
+    expect(resumed.follows?.[0].closed).toBeUndefined()
+    if (via !== 'subscription') expect(checked).toBe(true)
+    const ref = resumed.assignments[1].id
+    h.engine.assignmentStarted(id, ref)
+    h.engine.inputsDelivered(id, ref, resumed.undelivered)
+    h.engine.inputsRead(id, resumed.undelivered)
+    h.engine.report(id, { state: 'ready', summary: 'review fixed' })
+    expect(db.tickets.get(id)?.ended).toBeUndefined()
+  },
+)
+test.each([
+  [false, false],
+  [false, true],
+  [true, false],
+])(
+  'notification replay respects trackComments=%s and trackReviews=%s',
+  async (trackComments, trackReviews) => {
+    const { hub, source, api, pr, comment, db } = fixture({
+      notifications: true,
+      trackComments,
+      trackReviews,
+    })
+    const id = source()
+    api.mockResolvedValue(pr)
+    await claim(hub, id, 3)
+    api.mockClear()
+    api.mockImplementation(async (path) => {
+      if (path.startsWith('/notifications'))
+        return [
+          { subject: { type: 'PullRequest', url: 'https://api.github.com/repos/a/b/pulls/3' } },
+        ]
+      if (path === '/issues/3') return { ...pr, created_at: '2020-01-01T00:00:00Z' }
+      if (path === '/pulls/3') return pr
+      if (path.startsWith('/issues/3/comments?')) return [comment(20, 3)]
+      if (path.startsWith('/pulls/3/comments?')) return [comment(21, 3)]
+      if (path.startsWith('/pulls/3/reviews?')) return [comment(22, 3)]
+      return []
+    })
+    await hub.round()
+    const paths = api.mock.calls.map(([path]) => path)
+    expect(paths.some((p) => p.startsWith('/issues/3/comments?'))).toBe(trackComments)
+    expect(paths.some((p) => p.startsWith('/pulls/3/comments?'))).toBe(trackReviews)
+    expect(paths.some((p) => p.startsWith('/pulls/3/reviews?'))).toBe(trackReviews)
+    expect(db.list('trigger')).toHaveLength(1 + Number(trackComments) + 2 * Number(trackReviews))
+  },
+)

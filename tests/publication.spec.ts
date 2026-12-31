@@ -5,7 +5,7 @@ import { Store, type Job } from '../src/store.ts'
 import { local } from '../src/engine.ts'
 import { Github, config } from '../src/github.ts'
 import { command } from '../src/console.ts'
-import { reconcile, type Publication } from '../src/publication.ts'
+import { bind, reconcile, type Publication } from '../src/publication.ts'
 import * as ws from '../src/workspace.ts'
 const sha = 'a'.repeat(40)
 const stores: Store[] = []
@@ -45,6 +45,7 @@ function setup() {
   db.set('tree', id, w)
   db.set('head', id, sha)
   const pr = {
+    user: { login: 'bot' },
     state: 'open',
     head: { ref: w.branch, repo: { full_name: 'owner/repo' }, sha },
     base: { ref: 'main' },
@@ -226,3 +227,51 @@ test('REST lifecycle from creation through authorized review and merge', async (
   expect(db.tickets.get(id)?.ended?.outcome).toBe('merged')
   expect(api.mock.calls.filter(([, body]) => body)).toHaveLength(1)
 })
+
+test.each(['untrusted', 'absent'])(
+  'author %s cannot claim an existing matching branch',
+  async (mode) => {
+    const { hub, api, git, w, pr } = setup()
+    api.mockResolvedValue([
+      {
+        ...pr,
+        user: mode === 'absent' ? undefined : { login: 'someone' },
+        head: { ...pr.head, sha: 'b'.repeat(40) },
+      },
+    ])
+    await expect(hub.publish(w, 'task')).rejects.toThrow(/作者/)
+    expect(git.mock.calls.some(([, op]) => op === 'push')).toBe(false)
+  },
+)
+test.each(['before', 'during', 'after'])(
+  'an open non-owned binding is exclusive %s publication',
+  async (when) => {
+    const { h, hub, api, git, w, pr, id } = setup()
+    h.engine.receive(local('another', 'second'))
+    const other = h.engine.decide('second', {
+      kind: 'accept',
+      title: 'another',
+      scope: 'another',
+      reason: 'direct',
+    }).ticketId!
+    const claim = () => h.engine.bindThread(other, { source: 'github', id: '9' }, false)
+    if (when === 'before') {
+      claim()
+      api.mockResolvedValue([{ ...pr, head: { ...pr.head, sha: 'b'.repeat(40) } }])
+      await expect(hub.publish(w, 'task')).rejects.toThrow(/归属/)
+      expect(git.mock.calls.some(([, op]) => op === 'push')).toBe(false)
+    } else if (when === 'during') {
+      api.mockResolvedValueOnce([]).mockImplementationOnce(async () => {
+        claim()
+        return pr
+      })
+      await expect(hub.publish(w, 'task')).rejects.toThrow(/归属/)
+    } else {
+      api.mockResolvedValueOnce([]).mockResolvedValueOnce(pr)
+      await hub.publish(w, 'task')
+      claim()
+      expect(() => bind(h, h.db.get<Publication>('publication', id)!)).toThrow(/归属/)
+    }
+    expect(h.get(id).follows).toBeUndefined()
+  },
+)

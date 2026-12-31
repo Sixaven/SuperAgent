@@ -7,7 +7,7 @@ import {
   pullTrigger,
   type PullRef,
 } from './github-trigger.ts'
-import { claimPull, observePull, readPull } from './github-pull.ts'
+import { claimPull, observePull, readPull, type Pull } from './github-pull.ts'
 import { cursorAt, pollThreads } from './poll.ts'
 import { sourceContext } from './bridge.ts'
 
@@ -47,6 +47,21 @@ export async function round(hub: Github, scheduled = false) {
     }
   }
   const refs = new Map<number, PullRef>()
+  const closedFollows = new Set<number>()
+  const latestPull = new Map<number, Pull>()
+  async function readState(number: number) {
+    const pr = await readPull(ctx, number)
+    latestPull.set(number, pr)
+    return pr
+  }
+  function rebind(pr: Pull) {
+    if (pr.state !== 'open' || pr.merged) return
+    const key = 'github:' + pr.number
+    const reopened = ctx.tickets
+      .open()
+      .filter((t) => t.follows?.some((f) => f.thread === key && f.closed))
+    if (reopened.length === 1) claimPull(ctx, reopened[0].id, pr)
+  }
   for (const t of db.tickets.list()) {
     for (const id of t.origin.triggerIds) {
       const trigger = db.triggers.get(id)
@@ -58,6 +73,7 @@ export async function round(hub: Github, scheduled = false) {
     for (const f of t.follows ?? [])
       if (/^github:\d+$/.test(f.thread)) {
         const number = Number(f.thread.slice(7))
+        if (f.closed) closedFollows.add(number)
         refs.set(number, { number, isPr: true })
       }
   }
@@ -85,7 +101,23 @@ export async function round(hub: Github, scheduled = false) {
       const target =
         ref ?? (kind === 'conversation' ? await reference(number) : { number, isPr: true })
       if (stopped()) return
-      hub.ingest(commentTrigger(comment, target, kind, c.account))
+      // A person's comment can wake a closed ticket synchronously. Restore its
+      // reopened PR in the same transaction, before a worker can report ready.
+      const trigger = commentTrigger(comment, target, kind, c.account)
+      if (
+        !target.isPr ||
+        !closedFollows.has(number) ||
+        !hub.host.engine.authorization.accepts(trigger)
+      ) {
+        hub.ingest(trigger)
+        continue
+      }
+      const pr = latestPull.get(number) ?? (await readState(number))
+      if (stopped()) return
+      db.atomic(() => {
+        hub.ingest(trigger)
+        rebind(pr)
+      })
     }
   }
   // Only read repository notifications, never mutate their read state.
@@ -124,9 +156,14 @@ export async function round(hub: Github, scheduled = false) {
           if (stopped()) return
           if (Date.parse(item.created_at) >= Date.parse(start))
             hub.ingest((ref.isPr ? pullTrigger : issueTrigger)(item, c.account))
-          if (ref.isPr) await observePull(ctx, await readPull(ctx, n))
-          await comments('/issues/' + n + '/comments?since=' + start, 'conversation', start, ref)
           if (ref.isPr) {
+            const pr = await readState(n)
+            if (stopped()) return
+            await observePull(ctx, pr)
+          }
+          if (c.trackComments)
+            await comments('/issues/' + n + '/comments?since=' + start, 'conversation', start, ref)
+          if (ref.isPr && c.trackReviews) {
             await comments('/pulls/' + n + '/comments?since=' + start, 'inline', start, ref)
             await comments('/pulls/' + n + '/reviews', 'review', start, ref)
           }
@@ -197,14 +234,11 @@ export async function round(hub: Github, scheduled = false) {
       const target = ref
       if (target.isPr)
         await part('pr', async () => {
-          const pr = await readPull(ctx, n)
+          const pr = await readState(n)
           if (stopped()) return
           const closed = await observePull(ctx, pr)
           if (!closed) {
-            const reopened = ctx.tickets
-              .open()
-              .filter((t) => t.follows?.some((f) => f.thread === thread.key && f.closed))
-            if (reopened.length === 1) claimPull(ctx, reopened[0].id, pr)
+            rebind(pr)
             if (c.trackChecks) await part('checks', () => hub.checks(pr.head.sha, pr))
           }
         })
