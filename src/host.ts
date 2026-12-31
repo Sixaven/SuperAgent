@@ -238,7 +238,7 @@ export class Host {
     if (!id || matches.length !== 1) throw Error('请输入唯一工单编号')
     return matches[0]
   }
-  async session(id: string, cwd: string, write: boolean) {
+  async session(id: string, cwd: string, write: boolean, live = () => true) {
     let thread = this.threads.get(id)
     if (!thread) {
       // A router carries no execution state. Refresh an old tool schema without
@@ -267,6 +267,7 @@ export class Host {
         write,
         previous,
       )
+      if (!live()) return thread
       this.db.atomic(() => {
         this.db.set('session', id, thread)
         // Resumed App Server threads retain their original dynamic tool schema.
@@ -420,7 +421,12 @@ export class Host {
       return
     }
     // Check the candidate again after opening a session. A previous attempt may have expired.
-    const thread = await this.session('main', this.repo, false)
+    const thread = await this.session(
+      'main',
+      this.repo,
+      false,
+      () => this.engine.candidate(j.id)?.evalId === j.ref,
+    )
     if (this.engine.candidate(j.id)?.evalId !== j.ref) return
     const cards = [c]
     const operator = (t: (typeof requests)[number]) =>
@@ -681,7 +687,8 @@ export class Host {
     }
     if (!this.current(j)) return
     this.phase(j, 'opening')
-    const thread = await this.session(id, w.path, true)
+    const thread = await this.session(id, w.path, true, () => !!this.current(j))
+    if (!this.current(j)) return
     await this.delivery.reconcile(id, ref)
     t = this.current(j)
     if (!t) return
@@ -943,11 +950,13 @@ export class Host {
             )
         )
           throw Error('检测到敏感文件名，未提交')
+        if (!this.current(j)) return
         await git(w.path, 'add', '-A', '--', '.')
         if (!this.current(j)) return
         await git(w.path, 'commit', '-m', 'SuperAgent ' + id.slice(0, 8) + ': ' + t.title)
       }
       const head = await git(w.path, 'rev-parse', 'HEAD')
+      if (!this.current(j)) return
       this.db.set('head', id, head)
       this.db.log(id, '交付 ' + w.branch + ' ' + head)
       if (

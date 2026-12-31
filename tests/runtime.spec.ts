@@ -420,6 +420,11 @@ test('status-only dispatch uses a read-only turn, cannot publish, then restores 
       sandboxPolicy: { type: 'readOnly', networkAccess: false },
     })
     server.emit('event', 'turn/started', { threadId: 'worker', turn: { id: 't' } })
+    return { turn: { id: 't' } }
+  })
+  try {
+    const running = h.execute(delivery)
+    await vi.waitFor(() => expect(h.active.get(id)?.turn).toBe('t'))
     const handle = server.handlers.get('worker')!
     await expect(
       handle('orchestrator_report', { state: 'ready', summary: 'publish' }, 't'),
@@ -429,10 +434,7 @@ test('status-only dispatch uses a read-only turn, cannot publish, then restores 
       threadId: 'worker',
       turn: { id: 't', status: 'completed' },
     })
-    return { turn: { id: 't' } }
-  })
-  try {
-    await h.execute(delivery)
+    await running
     expect(h.get(id).ended).toBeUndefined()
     expect(h.get(id).undelivered).toEqual([])
     await h.session(id, 'demo', true)
@@ -1110,5 +1112,131 @@ test('even a 503 during publication cannot schedule a second publication', async
     prepare.mockRestore()
     git.mockRestore()
     db.db.close()
+  }
+})
+
+// Adapted from DSH 8c32a9d tests/runtime-concurrency.spec.ts.
+test('a delivery stopped while its session opens never sends inputs or adopts a stale thread', async () => {
+  const { h, db, id, job, server } = accepted()
+  const tree = { id, target: 'main', path: 'demo', base: 'base', branch: 'work' }
+  const prepare = vi.spyOn(ws, 'prepare').mockResolvedValue(tree)
+  try {
+    await command(h, '/tell ' + id + ' extra')
+    server.open = vi.fn(async () => {
+      h.engine.stopTicket(id, 'stop')
+      return 'stale'
+    })
+    server.run = vi.fn()
+    await h.execute({ ...job, kind: 'delivery', key: 'delivery:' + job.ref })
+    expect(server.run).not.toHaveBeenCalled()
+    expect(db.get('session', id)).toBeUndefined()
+    expect(h.get(id).ended).toBeTruthy()
+  } finally {
+    prepare.mockRestore()
+    db.db.close()
+  }
+})
+test('a late quota response cannot release a newer wait', async () => {
+  const { h, db, job, server } = accepted()
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(1000000)
+  try {
+    const failure = new ModelFailure({ codexErrorInfo: 'usageLimitExceeded' })
+    const until = h.recovery.schedule(job, failure)!.due
+    clock.mockReturnValue(until)
+    let release!: (x: unknown) => void
+    server.call = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          release = resolve
+        }),
+    )
+    const read = h.recovery.recheck(server)
+    h.recovery.schedule(job, failure)
+    release({ ordinaryUsageAllowed: true })
+    await read
+    expect(db.get('limits', 'until')).toBe(until + 60000)
+    clock.mockReturnValue(until + 60000)
+    server.call = vi
+      .fn()
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({ ordinaryUsageAllowed: true })
+    await h.recovery.recheck(server)
+    expect(db.get('limits', 'until')).toBe(until + 360000)
+    clock.mockReturnValue(until + 360000)
+    await h.recovery.recheck(server)
+    expect(db.get('limits', 'until')).toBeUndefined()
+  } finally {
+    clock.mockRestore()
+    db.db.close()
+  }
+})
+test('a partial window update retains the known reset until positive evidence', () => {
+  const { db, h } = accepted()
+  const update = (primary: object) =>
+    h.recovery.observe('account/rateLimits/updated', { rateLimits: { primary } })
+  update({ usedPercent: 100, resetsAt: 1234 })
+  update({ usedPercent: 100 })
+  update({ resetsAt: 1235 })
+  expect(db.list('windows')).toEqual([1234000])
+  update({ usedPercent: 12 })
+  expect(db.list('windows')).toEqual([])
+  db.db.close()
+})
+
+test('early completion belongs only to the turn acknowledged by turn/start', async () => {
+  const { db, server } = fixture()
+  server.input = Server.prototype.input
+  server.call = vi.fn(async () => {
+    for (const [id, status] of [
+      ['old', 'failed'],
+      ['new', 'completed'],
+    ]) {
+      server.emit('event', 'turn/started', { threadId: 'x', turn: { id } })
+      server.emit('event', 'turn/completed', { threadId: 'x', turn: { id, status } })
+    }
+    return { turn: { id: 'new' } }
+  })
+  const started = vi.fn()
+  expect(await Server.prototype.run.call(server, 'x', 'new', started)).toBe('completed')
+  expect(started.mock.calls).toEqual([['new']])
+  db.db.close()
+})
+test('SQLite reopen preserves the checkpoint and pending person input across a handoff', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = mkdtempSync(join(tmpdir(), 'superagent-restart-'))
+  const path = join(dir, 'state.db')
+  const f = fixture()
+  f.db.db.close()
+  let db = new Store(path)
+  try {
+    const h = new Host(db, 'demo', 'demo', undefined, f.server)
+    h.engine.receive(local('task', 'original'))
+    h.engine.decide('original', { kind: 'accept', title: 'task', scope: 'task', reason: 'request' })
+    const [job] = db.list<Job>('queue')
+    db.remove('queue', job.key)
+    h.engine.assignmentStarted(job.id, job.ref)
+    await command(h, '/tell ' + job.id + ' preserve-me')
+    db.set('handoff', job.id, { ref: job.ref, completed: 'worked', next: 'inspect' })
+    db.set('inflight', job.key, { ...job, phase: 'handoff' })
+    db.db.close()
+    db = new Store(path)
+    const next = new Host(db, 'demo', 'demo', undefined, fixtureServer())
+    await next.init()
+    await next.init()
+    const t = next.get(job.id)
+    expect(t.assignments).toHaveLength(2)
+    expect(next.current(job)).toBeUndefined()
+    expect(JSON.stringify(next.inputs(t, t.undelivered)).match(/preserve-me/g)).toHaveLength(1)
+    expect(db.get('handoff', job.id)).toMatchObject({ next: 'inspect' })
+  } finally {
+    db.db.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+  function fixtureServer() {
+    const next = fixture()
+    next.db.db.close()
+    return next.server
   }
 })

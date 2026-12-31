@@ -35,10 +35,12 @@ export class Server extends EventEmitter {
     string,
     { thread: string; turn: string; description: string; resolve: (value: string) => void }
   >()
-  cancelApprovals(thread: string) {
-    for (const a of this.approvals.values()) if (a.thread === thread) a.resolve('decline')
+  cancelApprovals(thread: string, turn?: string) {
+    for (const a of this.approvals.values())
+      if (a.thread === thread && (!turn || a.turn === turn)) a.resolve('decline')
   }
   pending = new Map<number, { ok: (v: any) => void; fail: (e: Error) => void }>()
+  private starting?: Map<string, Promise<string | undefined>>
   handlers = new Map<string, (name: string, data: any, turn: string) => Promise<string>>()
   constructor() {
     super()
@@ -92,7 +94,7 @@ export class Server extends EventEmitter {
       return
     }
     if (id === undefined) {
-      if (method === 'turn/completed') this.cancelApprovals(p.threadId)
+      if (method === 'turn/completed') this.cancelApprovals(p.threadId, p.turn.id)
       this.emit('event', method, p)
       return
     }
@@ -100,6 +102,8 @@ export class Server extends EventEmitter {
       let success = false,
         text = ''
       try {
+        const opening = this.starting?.get(p.threadId)
+        if (opening && (await opening) !== p.turnId) throw Error('过期的工具调用')
         const handle = this.handlers.get(p.threadId)
         if (!handle) throw Error('Unknown thread')
         text = await handle(p.tool, p.arguments, p.turnId)
@@ -166,15 +170,24 @@ export class Server extends EventEmitter {
     }: { signal?: AbortSignal; statusOnly?: boolean; clientUserMessageId?: string } = {},
   ) {
     let turnId: string | undefined
+    signal?.throwIfAborted()
+    this.starting ??= new Map()
+    if (this.starting.has(threadId)) throw Error('该线程已有执行轮次')
+    let resolve!: (id?: string) => void
+    this.starting.set(
+      threadId,
+      new Promise<string | undefined>((ok) => {
+        resolve = ok
+      }),
+    )
     const done = new EventEmitter()
+    const early = new Map<string, unknown>()
     const finish = once(done, 'end')
     const onEvent = (method: string, p: any) => {
       if (p.threadId !== threadId) return
-      if (method === 'turn/started' && !turnId) {
-        turnId = p.turn.id
-        started?.(turnId!)
-      }
-      if (method === 'turn/completed' && (!turnId || p.turn.id === turnId)) done.emit('end', p.turn)
+      if (method !== 'turn/completed') return
+      if (!turnId) early.set(p.turn.id, p.turn)
+      else if (p.turn.id === turnId) done.emit('end', p.turn)
     }
     const lost = (e: Error) => done.emit('end', { status: 'failed', error: e })
     const cancelled = () => lost(new Error('研判已过期'))
@@ -190,11 +203,14 @@ export class Server extends EventEmitter {
           ? { approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false } }
           : {}),
       })
-      // Either the notification or the RPC response may arrive first.
-      if (!turnId) {
-        turnId = turn.id
+      // A late completion from the previous turn may precede this RPC response.
+      turnId = turn.id
+      if (!signal?.aborted) {
         started?.(turn.id)
+        resolve(turn.id)
       }
+      if (early.has(turn.id)) done.emit('end', early.get(turn.id))
+      early.clear()
       const [result] = await finish
       if (result.status === 'failed') {
         if (result.error instanceof Error) throw result.error
@@ -202,6 +218,8 @@ export class Server extends EventEmitter {
       }
       return result.status as string
     } finally {
+      resolve()
+      this.starting.delete(threadId)
       signal?.removeEventListener('abort', cancelled)
       this.off('event', onEvent)
       this.off('disconnect', lost)

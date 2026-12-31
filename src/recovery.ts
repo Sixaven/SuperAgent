@@ -39,7 +39,7 @@ export class Recovery {
       const r = p.rateLimits
       for (const name of ['primary', 'secondary']) {
         const w = r?.[name]
-        if (!w) continue
+        if (!w || !Number.isFinite(w.usedPercent) || w.usedPercent < 0) continue
         const id = (r.limitId ?? 'codex') + ':' + name
         if (
           w.usedPercent >= 100 &&
@@ -48,7 +48,7 @@ export class Recovery {
           w.resetsAt <= 8640000000000
         )
           this.db.set('windows', id, w.resetsAt * 1000)
-        else this.db.remove('windows', id)
+        else if (w.usedPercent < 100) this.db.remove('windows', id)
       }
       return
     }
