@@ -9,6 +9,7 @@ import { local } from './engine.ts'
 import { git, merge, type Workspace } from './workspace.ts'
 import { randomUUID } from 'node:crypto'
 export const help = [
+  '  /unsubscribe 来源:线程编号 取消该线程的订阅',
   '  /github 资源路径 只读查询                 /claim 工单编号 PR编号 认领 PR',
   '  /resume-publish 编号 完整提交哈希  核对已有推送后继续创建 PR',
   '  /publication 编号 查看发布记录           /reconcile 编号 核对 PR',
@@ -35,6 +36,8 @@ export const help = [
 export async function command(h: Host, line: string) {
   const [cmd, id, ...parts] = line.trim().split(/\s+/)
   const db = h.db
+  if (cmd === '/unsubscribe' && id?.includes(':'))
+    return h.engine.unsubscribe(id) ? '已退订' : '没有订阅'
   if (cmd === '/reload') {
     if (!h.reload) throw Error('当前未启用配置重载')
     h.reload()
@@ -72,7 +75,16 @@ export async function command(h: Host, line: string) {
         '    待审批 ' +
         h.server.approvals.size,
       ...db.tickets.list().map((t) => {
-        return t.id.slice(0, 8) + '  ' + status(h, t).padEnd(12) + '  ' + t.title
+        return (
+          t.id.slice(0, 8) +
+          '  ' +
+          status(h, t).padEnd(12) +
+          '  ' +
+          t.title +
+          (db.get<{ name: string }>('routing', t.id)?.name
+            ? '  [' + db.get<{ name: string }>('routing', t.id)!.name + ']'
+            : '')
+        )
       }),
     ].join('\n')
   }

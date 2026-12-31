@@ -1,3 +1,4 @@
+import { names } from './routing.ts'
 import {
   Engine,
   followupOwners,
@@ -43,6 +44,19 @@ export class InboxEngine extends Engine {
     readonly authorization: import('./authorization.ts').Authorization,
   ) {
     super(options)
+  }
+  override candidate(id: string) {
+    const c = super.candidate(id)
+    if (!c) return
+    const tickets = new Map(c.tickets.map((t) => [t.id, t]))
+    for (const t of this.authorization.requests(c)) {
+      if (t.source !== 'local' || t.actor.id !== 'operator') continue
+      for (const key of names(t.text)) {
+        const target = this.db.tickets.get(key)
+        if (target && this.authorization.permits(target)) tickets.set(key, target)
+      }
+    }
+    return { ...c, tickets: [...tickets.values()] }
   }
   private enqueue(relay: Relay) {
     if (

@@ -10,6 +10,10 @@ export function build(db: Store, options: Configuration = { delivery: 'local' })
   const engine = new InboxEngine(
     {
       repo: db,
+      prepareTicket: (ticket, outcome) => {
+        if (outcome.name) db.set('routing', ticket.id, { name: outcome.name })
+        return ticket
+      },
       policy: () => authorization.policy,
       scope: { scope: (input) => authorization.scope.scope(input) },
       assessor: {
@@ -47,6 +51,7 @@ export function local(text: string, id: string, thread = id): Trigger {
     id,
     source: 'local',
     actor: { source: 'local', id: 'operator' },
+    channel: { source: 'local', thread, address: {} },
     addressed: 'direct',
     human: true,
     threads: [{ source: 'local', id: thread }],

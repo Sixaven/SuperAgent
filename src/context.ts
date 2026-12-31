@@ -1,3 +1,4 @@
+import { wordCount, IM_WORDS } from './infra/text.ts'
 import { latestReport, threadKey, type Engine, type Ticket } from './core/index.ts'
 import { tool } from './codex.ts'
 import { reportRelay } from './relay.ts'
@@ -56,7 +57,7 @@ export class RoutingContext {
       typeof fact !== 'string' ||
       !fact.trim() ||
       fact.length > 600 ||
-      fact.trim().split(/\s+/).length > 100 ||
+      wordCount(fact) > IM_WORDS ||
       !(this.expanded.get(source) ?? relay.body.summary)?.includes(fact)
     )
       throw Error('只能摘录报告中不超过 100 词的原文')
