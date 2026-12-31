@@ -113,6 +113,15 @@ export class Recovery {
       this.checking = false
     }
   }
+  noteUsageFailure(error: unknown) {
+    if (!(error instanceof ModelFailure) || error.kind !== 'usageLimitExceeded') return
+    const reset = Math.max(0, ...this.db.list<number>('windows'))
+    this.db.set(
+      'limits',
+      'until',
+      Math.max(Date.now() + 60000, reset + 1000, this.db.get<number>('limits', 'until') ?? 0),
+    )
+  }
   schedule(job: Job, error: unknown): Retry | undefined {
     if (!(error instanceof ModelFailure)) return
     const { db } = this

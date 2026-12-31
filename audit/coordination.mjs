@@ -240,11 +240,11 @@ for (const early of [true, false]) {
   const next = new Host(db, 'demo', 'demo', undefined, server)
   await next.init()
   const [retry] = db.list('queue')
-  await next.assess(retry).catch(() => {})
+  if(retry) await next.assess(retry).catch(() => {})
   console.log('N', {
-    sameEval: job.ref === retry.ref,
-    sameThread: seen[0].thread === seen[1].thread,
-    samePrompt: seen[0].prompt === seen[1].prompt,
+    sameEval: job.ref === retry?.ref,
+    sameThread: seen[0].thread === seen[1]?.thread,
+    samePrompt: seen[0].prompt === seen[1]?.prompt,
     ids: seen.map((s) => s.clientId),
   })
   await close()
@@ -320,16 +320,18 @@ for (const early of [true, false]) {
   db.db.close()
 }
 {
-  const { h, db, server, close } = fixture()
-  db.set('session', 'a', 'gone')
+  const { h, db, server, close, accept, e } = fixture()
+  const { id } = accept('a')
+  e.report(id, { state:'waiting', summary:'handoff' })
+  db.set('session', id, 'gone')
   const resumes = []
   server.open = async (_cwd, _tools, _write, previous) => {
     resumes.push(previous)
     if (previous) throw Error('thread not found')
     return 'new'
   }
-  for (let i = 0; i < 2; i++) await h.session('a', 'demo', true).catch(() => {})
-  console.log('P', { resumes, stored: db.get('session', 'a') })
+  for (let i = 0; i < 2; i++) await h.session(id, 'demo', true).catch(() => {})
+  console.log('P', { resumes, stored: db.get('session', id) })
   await close()
 }
 {

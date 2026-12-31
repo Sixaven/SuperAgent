@@ -1,3 +1,4 @@
+import { allowRetry, feedbackLog } from './feedback.ts'
 import { history, trace, sourceHealth } from './history.ts'
 import { stopFollowup } from './followup-stop.ts'
 import { link, mail } from './inbox.ts'
@@ -11,6 +12,7 @@ import { local } from './engine.ts'
 import { git, merge, type Workspace } from './workspace.ts'
 import { randomUUID } from 'node:crypto'
 export const help = [
+  '  /pause 暂停新轮次   /resume 继续调度   /queue 查看队列和执行槽',
   '  /policies [版本号] 策略历史    /prompts [版本号] 提示历史    /trace 编号 投递与交接',
   '  /unsubscribe 来源:线程编号 取消该线程的订阅',
   '  /github 资源路径 只读查询                 /claim 工单编号 PR编号 认领 PR',
@@ -27,6 +29,8 @@ export const help = [
   '  /health 模型退避状态                    /handoff 编号 查看交接记录',
   '  /inbox 查看待送达通知                    /follow 接收工单 来源工单',
   '  /unfollow 接收工单 来源工单               /links 查看协作关系',
+  '  /feedback 主会话协调记录                 /allow-retry 编号 授权主会话重试一次',
+  '  /observations 只读规则评估记录',
   '  /tasks 编号 查看委派内容和子任务结论',
   '  /status 编号 请求等待中的执行者汇报',
   '  /settle 编号 重新核对并清理未收尾的终端',
@@ -39,6 +43,29 @@ export const help = [
 export async function command(h: Host, line: string) {
   const [cmd, id, ...parts] = line.trim().split(/\s+/)
   const db = h.db
+  if (cmd === '/feedback') return feedbackLog(h)
+  if (cmd === '/observations')
+    return (
+      db
+        .list<Decision>('decision')
+        .filter((d) => d.audit?.rule_assessments)
+        .slice(-20)
+        .map((d) => JSON.stringify({ id: d.id, audit: d.audit }))
+        .join('\n') || '暂无规则评估'
+    )
+  if (cmd === '/allow-retry') {
+    allowRetry(h, h.get(id))
+    return '已授权主会话对本次失败重试一次'
+  }
+  if (cmd === '/pause' || cmd === '/resume') {
+    db.atomic(() => {
+      h.scheduler.pause(cmd === '/pause')
+      h.engine.evaluateDue()
+    })
+    h.tick()
+    return h.scheduler.describe()
+  }
+  if (cmd === '/queue') return h.scheduler.describe()
   if (cmd === '/unsubscribe' && id?.includes(':'))
     return h.engine.unsubscribe(id) ? '已退订' : '没有订阅'
   if (cmd === '/reload') {

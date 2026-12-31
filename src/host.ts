@@ -1,7 +1,20 @@
+import {
+  restoreWorkers,
+  clearForRecovery,
+  scheduleRecovery,
+  threadMissing,
+  canReplace,
+} from './restore.ts'
+import { Scheduler } from './scheduler.ts'
+import { Later } from './app/effects.ts'
 import { handedOff, readByWorker } from './wakeup.ts'
+import { coordinate } from './feedback.ts'
+import { observeCandidate } from './observe.ts'
 import { registerPrompts, policies } from './history.ts'
 import { instructions } from './prompts.ts'
 import { applyBatch, batchRoute, applyLegacy } from './routing.ts'
+import { dispatchCard, triggerMessage } from './worker-card.ts'
+import { readableNote } from './linked-report.ts'
 import { ack, workerRead, unrelated, workerResource } from './resources.ts'
 import { bind, type Publication } from './publication.ts'
 import { childEnvironment } from './infra/environment.ts'
@@ -9,7 +22,7 @@ import { Recovery, retryAt } from './recovery.ts'
 import { handoff, checkpoint, continuation } from './handoff.ts'
 import { RoutingContext, note, follow, related, read } from './context.ts'
 import { AgentDelivery } from './delivery.ts'
-import { mail, acknowledge, envelope, priority, relayId } from './inbox.ts'
+import { mail, acknowledge, envelope, relayId } from './inbox.ts'
 import { Delegation, delegate, background, type Finding } from './delegate.ts'
 import { observe } from './ui/activity.ts'
 import { randomUUID } from 'node:crypto'
@@ -40,6 +53,11 @@ const handback = tool(
   'Return an independent human follow-up outside the mandate for fresh assessment. Never execute it here.',
   { triggerId: str, reason: str },
 )
+const answer = tool(
+  'orchestrator_answer',
+  'Finish this turn with a verified answer to a read human follow-up. Only the local outbox may deliver it.',
+  { trigger_id: str, text: str },
+)
 const report = tool(
   'orchestrator_report',
   'Report progress or a final result. For blocked describe what needs a human.',
@@ -52,8 +70,11 @@ type MainTurn = { job: Job; thread: string; turn: string; cancel: AbortControlle
 export class Host {
   engine
   readonly promptRevision: number
+  readonly models: import('./github.ts').Configuration['models']
+  readonly prompts: typeof instructions
   delivery: AgentDelivery
   recovery: Recovery
+  scheduler: Scheduler
   busy = new Set<string>()
   active = new Map<string, Active>()
   threads = new Map<string, string>()
@@ -69,8 +90,15 @@ export class Host {
     options: import('./github.ts').Configuration = { delivery: 'local' },
     public server = new Server(),
   ) {
+    this.scheduler = new Scheduler(db, () => this.busy, options.executor?.maxWorkers)
     this.engine = build(db, options)
-    this.promptRevision = registerPrompts(db, instructions)
+    this.models = options.models
+    this.prompts = { ...instructions }
+    for (const role of ['main', 'worker', 'feedback', 'observe'] as const) {
+      const extra = options.promptAppend?.[role]
+      if (extra) this.prompts[role] = '项目补充约定 ' + extra + '\n' + instructions[role]
+    }
+    this.promptRevision = registerPrompts(db, this.prompts)
     this.recovery = new Recovery(db)
     this.delivery = new AgentDelivery(this)
     this.server.on('event', (method, p) => {
@@ -148,6 +176,7 @@ export class Host {
       }
     }
     for (const job of interrupted) {
+      if (job.kind === 'assessment' && (await this.delivery.recoverAssessment(job))) continue
       const p = this.db.get<Publication>('publication', job.id)
       if (
         job.phase === 'publishing' &&
@@ -166,11 +195,7 @@ export class Host {
       if (job.phase === 'executing' && this.current(job)) {
         try {
           const replay = await this.delivery.reconcile(job.id, job.ref)
-          if (
-            replay &&
-            this.current(job)?.undelivered.length &&
-            !this.db.get('unsettled', job.id)
-          ) {
+          if (replay && this.current(job)?.undelivered.length && clearForRecovery(this, job.id)) {
             this.db.atomic(() => {
               this.db.queue('delivery', job.id, job.ref)
               this.db.remove('inflight', job.key)
@@ -202,12 +227,23 @@ export class Host {
         if (t && !t.ended && latestAssignment(t)?.id === job.ref) {
           this.db.remove('queue', 'delivery:' + job.ref)
           this.db.remove('queue', 'launch:' + job.ref)
+          // A restart during an opening retry must not replenish its budget.
+          if (
+            job.kind === 'delivery' &&
+            job.phase === 'opening' &&
+            this.db.get('retry', job.ref) &&
+            this.current(job) &&
+            clearForRecovery(this, job.id)
+          ) {
+            this.db.queue('delivery', job.id, job.ref)
+            return
+          }
           this.db.remove('retry', job.ref)
           if (
             (job.phase === 'opening' || job.phase === 'handoff') &&
             latestAssignment(t)?.state === 'running' &&
             !t.attention &&
-            !this.db.get('unsettled', job.id)
+            clearForRecovery(this, job.id)
           ) {
             this.engine.assignmentInterrupted(job.id, job.ref)
             this.db.log(job.id, '按原版规则恢复中断的执行记录')
@@ -222,6 +258,7 @@ export class Host {
         }
       })
     }
+    restoreWorkers(this)
   }
   submit(text: string, id = randomUUID() as string) {
     this.engine.receive(local(text, id))
@@ -242,35 +279,71 @@ export class Host {
         write || this.db.get('routerTools', id) === 5
           ? this.db.get<string>('session', id)
           : undefined
-      thread = await this.server.open(
-        cwd,
-        write
-          ? [
-              report,
-              handback,
-              follow,
-              delegate,
-              background,
-              handoff,
-              claimPR,
-              readGit,
-              ack,
-              workerRead,
-              unrelated,
-            ]
-          : [batchRoute, note, read],
-        write,
-        previous,
-      )
+      const stored = write && previous ? this.db.tickets.get(id) : undefined
+      const ref = stored && latestAssignment(stored)?.id
+      const open = (resume?: string) =>
+        this.server.open(
+          cwd,
+          write
+            ? [
+                report,
+                handback,
+                follow,
+                delegate,
+                background,
+                handoff,
+                claimPR,
+                readGit,
+                ack,
+                answer,
+                workerRead,
+                unrelated,
+              ]
+            : [batchRoute, note, read],
+          write,
+          resume,
+        )
+      let replacement = false
+      try {
+        thread = await open(previous)
+      } catch (error) {
+        if (
+          !previous ||
+          !threadMissing(error, previous) ||
+          !live() ||
+          !canReplace(this, id, previous, ref)
+        )
+          throw error
+        thread = await open()
+        if (!live() || !canReplace(this, id, previous, ref))
+          throw Error('会话重建时执行身份或回执已变化')
+        replacement = true
+      }
       if (!live()) return thread
       this.db.atomic(() => {
+        if (replacement && previous) {
+          this.db.set('retired', previous, { session: id, ref })
+          if (ref) this.db.set('rebuilt', ref, true)
+          this.db.log(id, '原线程已不存在，重建会话并核对交接')
+        }
         this.db.set('session', id, thread)
         // Resumed App Server threads retain their original dynamic tool schema.
-        if (!previous) this.db.set(write ? 'workerTools' : 'routerTools', id, write ? 7 : 5)
+        if (replacement || !previous)
+          this.db.set(write ? 'workerTools' : 'routerTools', id, write ? 8 : 5)
       })
       this.threads.set(id, thread)
     }
     return thread
+  }
+  committed(cancel: AbortController) {
+    if (this.assessing?.cancel === cancel) {
+      this.finishing = { ...this.assessing, deadline: Date.now() + 30000 }
+      this.assessing = undefined
+    }
+  }
+  finishMain(cancel: AbortController) {
+    if (this.assessing?.cancel === cancel) this.assessing = undefined
+    if (this.finishing?.cancel === cancel) this.finishing = undefined
   }
   assessing?: MainTurn
   private finishing?: MainTurn & { deadline: number; checking?: boolean }
@@ -309,6 +382,7 @@ export class Host {
     this.retireMain(pending, completed)
     this.db.log(pending.job.id, completed ? '主轮次已核实完成' : '主轮次收尾超时，隔离原线程')
   }
+  private preferFeedback = false
   tick() {
     if (this.closing) return
     this.engine.evaluateDue()
@@ -323,11 +397,11 @@ export class Host {
       closing.checking = true
       void this.reconcileMain(closing)
     }
-    const jobs = this.db
-      .list<Job>('queue')
-      .map((job) => ({ job, rank: priority(this.db, job) }))
-      .sort((a, b) => a.rank - b.rank)
-    for (const { job, rank } of jobs) {
+    if (this.preferFeedback && !this.busy.has('main')) {
+      this.preferFeedback = false
+      coordinate(this)
+    }
+    for (const { job, by } of this.scheduler.jobs()) {
       const key = job.kind === 'assessment' ? 'main' : job.id
       if (job.kind === 'stop') {
         this.db.remove('queue', job.key)
@@ -340,6 +414,7 @@ export class Host {
         this.db.remove('queue', job.key)
         continue
       }
+      if (this.scheduler.paused) continue
       if (this.busy.has(key)) {
         if (
           job.kind === 'delivery' &&
@@ -354,8 +429,6 @@ export class Host {
         continue
       }
       if (retryAt(this.db, job.ref) > Date.now()) continue
-      const workers = this.busy.size - Number(this.busy.has('main'))
-      if (job.kind !== 'assessment' && workers >= (rank === 1 ? 4 : 3)) continue
       if (
         job.kind === 'delivery' &&
         !this.current(job)?.undelivered.length &&
@@ -365,14 +438,27 @@ export class Host {
         continue
       }
       // Claim the persisted effect only after the domain transaction has committed.
+      if (!this.scheduler.claim(job, key, by)) continue
+      if (key === 'main') this.preferFeedback = true
       this.busy.add(key)
-      this.db.atomic(() => {
-        this.db.remove('queue', job.key)
-        this.db.set('inflight', job.key, job)
-      })
       void this.execute(job)
         .then(() => this.db.remove('retry', job.ref))
         .catch(async (e) => {
+          if (e instanceof Later) {
+            // Pause is not a failed attempt. Retain retry accounting and return
+            // the same durable job, unless the ticket or Eval has since ended.
+            const live =
+              job.kind === 'assessment'
+                ? this.engine.candidate(job.id)?.evalId === job.ref
+                : this.current(job)
+            if (live)
+              this.db.atomic(() => {
+                if (job.kind === 'launch') this.db.remove('queue', 'delivery:' + job.ref)
+                this.db.queue(job.kind, job.id, job.ref)
+                this.db.remove('inflight', job.key)
+              })
+            return
+          }
           this.db.log(job.id, String(e))
           const p = this.db.get<Publication>('publication', job.id)
           if (
@@ -399,7 +485,7 @@ export class Host {
               !worker?.reported &&
               !worker?.statusOnly &&
               !this.db.get('unsettled', job.id))
-          const next = live && safe && this.recovery.schedule(job, e)
+          const next = live && safe && scheduleRecovery(this, job, e)
           if (next) {
             if (next.mode === '上下文交接') this.threads.delete(key)
             return
@@ -425,11 +511,16 @@ export class Host {
           }
         })
         .finally(() => {
+          this.scheduler.slots.free(key)
           this.busy.delete(key)
           this.active.delete(key)
-          this.db.remove('inflight', job.key)
+          this.db.atomic(() => {
+            if (job.kind === 'assessment') this.db.remove('assessing', job.ref)
+            this.db.remove('inflight', job.key)
+          })
         })
     }
+    coordinate(this)
     this.db.effects.start()
   }
   current(j: Job) {
@@ -444,9 +535,10 @@ export class Host {
   async assess(j: Job) {
     const c = this.engine.candidate(j.id)
     if (!c || c.evalId !== j.ref) return
-    // Observe-only candidates never enter a model turn or reach tools with side effects.
+    if (c.strength === 'inferred')
+      return observeCandidate(this, j, c, this.engine.authorization.settings)
     let requests = this.engine.authorization.requests(c)
-    if (c.strength === 'inferred' || !requests.length) {
+    if (!requests.length) {
       this.engine.decide(j.id, { kind: 'ignore', evalId: j.ref, reason: '仅观察，未收到明确授权' })
       return
     }
@@ -458,6 +550,7 @@ export class Host {
       () => this.engine.candidate(j.id)?.evalId === j.ref,
     )
     if (this.engine.candidate(j.id)?.evalId !== j.ref) return
+    this.scheduler.check()
     requests = this.engine.authorization.requests(c)
     if (!requests.length) return
     const cards = [c]
@@ -482,7 +575,10 @@ export class Host {
           cards.push(next)
       }
     }
-    const context = new RoutingContext(this.db)
+    const context = new RoutingContext(
+      this.db,
+      (t) => t.ended?.by !== 'human' && this.engine.authorization.permits(t),
+    )
     // Do not let a fresh assessment bypass a notice whose receipt is still unknown.
     const queued = mail(this.db)
     const pending = queued.findIndex((r) => this.db.get('sending', relayId(r)))
@@ -492,10 +588,7 @@ export class Host {
     let decided = false
     const committed = () => {
       decided = true
-      if (this.assessing?.cancel === cancel) {
-        this.finishing = { ...this.assessing, deadline: Date.now() + 30000 }
-        this.assessing = undefined
-      }
+      this.committed(cancel)
     }
     let turnId = ''
     this.server.handlers.set(thread, async (name, d, turn) => {
@@ -521,7 +614,7 @@ export class Host {
     try {
       await this.server.run(
         thread,
-        instructions.main +
+        this.prompts.main +
           JSON.stringify({
             cards: cards.map((card) => ({
               trigger_id: card.triggers[0].id,
@@ -548,6 +641,7 @@ export class Host {
         (turn) => {
           turnId = turn
           this.db.atomic(() => {
+            this.db.set('assessing', j.ref, { thread, turn, clientId: clientUserMessageId })
             this.engine.candidateDelivered(j.ref)
             acknowledge(this.db, batch)
             for (const r of batch) {
@@ -557,14 +651,13 @@ export class Host {
           })
           this.assessing = { job: j, thread, turn, cancel }
         },
-        { signal: cancel.signal, clientUserMessageId },
+        { signal: cancel.signal, clientUserMessageId, model: this.models?.main },
       )
       if (!decided) throw Error('主会话没有提交决策')
     } catch (error) {
       if (!decided || !cancel.signal.aborted) throw error
     } finally {
-      if (this.assessing?.cancel === cancel) this.assessing = undefined
-      if (this.finishing?.cancel === cancel) this.finishing = undefined
+      this.finishMain(cancel)
       this.server.handlers.delete(thread)
     }
   }
@@ -574,16 +667,23 @@ export class Host {
     return ids.map((id) => {
       const i = inputs.get(id)
       if (!i) throw Error('找不到待投递输入 ' + id)
+      if (i.kind === 'note' && !readableNote(this.db, this.engine, t.id, i.text))
+        return { kind: 'note' as const, text: '关联报告已不可用。' }
       if (i.kind !== 'trigger') return i
       const trigger = this.db.triggers.get(i.triggerId)
       if (!trigger) throw Error('找不到原始消息 ' + i.triggerId)
       if (trigger.human && !this.engine.authorization.accepts(trigger)) {
-        return { kind: 'note', text: '该消息的发送者已不在授权列表中，跳过内容。' }
+        return { kind: 'note' as const, text: '该消息的发送者已不在授权列表中，跳过内容。' }
       }
       return {
         kind: i.kind,
         triggerId: i.triggerId,
-        text: trigger.text,
+        ...triggerMessage(trigger, { source_url: trigger.url }, i.note),
+        // Old tool schemas cannot resolve a resource. Automated events are not
+        // human requests, so keep their complete payload scoped to this input.
+        ...(!trigger.human || (this.db.get<number>('workerTools', t.id) ?? 1) < 7
+          ? { text: trigger.text, read: undefined }
+          : {}),
         source: trigger.source,
         human: trigger.human,
         context: i.context,
@@ -593,6 +693,7 @@ export class Host {
     })
   }
   async steer(id: string) {
+    if (this.scheduler.paused) return
     const a = this.active.get(id)
     if (!a?.turn || a.statusOnly || a.reported || a.stopping || this.steering.has(id)) return
     const t = this.get(id)
@@ -673,12 +774,12 @@ export class Host {
       await this.finishPending(id)
     }
     if (!this.current(j)) return
+    this.scheduler.check()
     const w = await prepare(this.repo, this.home, id, this.db.get('tree', id))
     this.db.set('tree', id, w)
     if (!this.current(j)) return
+    this.scheduler.check()
     if (j.kind === 'launch') {
-      this.engine.assignmentStarted(id, ref)
-      if (this.db.get('queue', 'delivery:' + ref)) this.db.remove('queue', 'delivery:' + ref)
       if (
         existsSync(join(w.path, 'package-lock.json')) &&
         !existsSync(join(w.path, 'node_modules'))
@@ -694,10 +795,17 @@ export class Host {
       }
     }
     if (!this.current(j)) return
+    this.scheduler.check()
+    if (j.kind === 'launch') {
+      if (latestAssignment(t)?.state === 'pending') this.engine.assignmentStarted(id, ref)
+      if (this.db.get('queue', 'delivery:' + ref)) this.db.remove('queue', 'delivery:' + ref)
+    }
     this.phase(j, 'opening')
     const thread = await this.session(id, w.path, true, () => !!this.current(j))
     if (!this.current(j)) return
+    this.scheduler.check()
     await this.delivery.reconcile(id, ref)
+    this.scheduler.check()
     t = this.current(j)
     if (!t) return
     // DSH injects collected job exits silently. Codex receives them with the
@@ -720,7 +828,6 @@ export class Host {
     const ids = t.undelivered
     if (j.kind === 'delivery' && !ids.length && !this.db.get('retry', ref)) return
     const changes = this.inputs(t, ids)
-    const goal = this.engine.authorization.goals(t)
     const active: Active = { thread, ref, children: new Set(), job: j }
     const statusOnly =
       ids.length > 0 && ids.every((input) => input.startsWith('status:' + id + ':'))
@@ -732,11 +839,17 @@ export class Host {
     const offers = version >= 3 ? related(this.db, t) : []
     const delegation = new Delegation(this.server, this.db, id, active, w.path, t.mandate.scope)
     active.delegation = delegation
+    let startReceipt: string | undefined
     let pendingBackground: Promise<string> | undefined
     let readAtQuestion: Map<string, string> | undefined
     this.server.handlers.set(thread, async (name, d, turn) => {
       if (!active.turn || turn !== active.turn || active.stopping || !this.current(j))
         throw Error('过期的执行轮次')
+      // A tool call from this exact turn is also proof a model step occurred.
+      if (startReceipt) {
+        this.delivery.confirm(thread, startReceipt, true)
+        startReceipt = undefined
+      }
       if (
         version >= 7 &&
         !statusOnly &&
@@ -814,6 +927,7 @@ export class Host {
           final ||
           !reached ||
           !trigger ||
+          !this.engine.authorization.accepts(trigger) ||
           !followupOwners(trigger, this.db).includes(id) ||
           typeof d.reason !== 'string' ||
           !d.reason.trim()
@@ -822,6 +936,37 @@ export class Host {
         const queued = this.engine.handback(id, trigger.id, d.reason.trim().slice(0, 1000))
         this.db.log(id, '退回追加消息 ' + trigger.id)
         return queued ? '已交回主会话研判' : '已退回，仍有其他工单负责'
+      }
+      if (
+        name === answer.name &&
+        version >= 8 &&
+        !statusOnly &&
+        !final &&
+        !pendingBackground &&
+        !delegation.pending &&
+        !this.steering.has(id)
+      ) {
+        const trigger = typeof d.trigger_id === 'string' && this.db.triggers.get(d.trigger_id)
+        if (
+          !trigger ||
+          !this.engine.authorization.accepts(trigger) ||
+          !followupOwners(trigger, this.db).includes(id) ||
+          !this.get(id).inputs.some(
+            (i) =>
+              i.kind === 'trigger' &&
+              !i.context &&
+              i.triggerId === trigger.id &&
+              i.deliveredTo === ref &&
+              i.readAt,
+          ) ||
+          typeof d.text !== 'string' ||
+          !d.text.trim() ||
+          d.text.length > 2000
+        )
+          throw Error('只能答复本次已读且获授权的人工追问')
+        final = { state: 'waiting', answers: trigger.id, summary: d.text.trim() }
+        active.reported = true
+        return '已记录答复，结束本轮后交主会话核对'
       }
       if (
         name !== report.name ||
@@ -849,14 +994,14 @@ export class Host {
     const policy = policies(this.db).revision()
     const prompt = statusOnly
       ? instructions.status + JSON.stringify(changes)
-      : instructions.worker +
+      : this.prompts.worker +
         (version >= 5 ? instructions.handoff : '') +
         (version >= 4 ? instructions.background : '') +
         (version >= 3 ? instructions.delegate : '') +
         (supportsHandback ? instructions.handback : '') +
         instructions.context +
         JSON.stringify({
-          goal,
+          ...dispatchCard(this.db, this.engine, t, ref, version >= 7),
           github:
             version >= 6 && this.github
               ? {
@@ -876,9 +1021,8 @@ export class Host {
         })
     try {
       this.phase(j, 'executing')
-      const clientUserMessageId = ids.length
-        ? this.delivery.begin(id, ref, thread, ids, 'start')
-        : undefined
+      startReceipt = ids.length ? this.delivery.begin(id, ref, thread, ids, 'start') : undefined
+      const clientUserMessageId = startReceipt
       const status = await this.server.run(
         thread,
         prompt,
@@ -891,10 +1035,10 @@ export class Host {
           }
           this.db.atomic(() => {
             this.db.set('turn', id, { turn, thread, ref, policy, prompt: this.promptRevision })
-            if (clientUserMessageId) this.delivery.confirm(thread, clientUserMessageId, true)
+            if (clientUserMessageId) this.delivery.confirm(thread, clientUserMessageId, false)
           })
         },
-        { statusOnly, clientUserMessageId },
+        { statusOnly, clientUserMessageId, model: this.models?.worker },
       )
       this.phase(j, 'settling')
       if (status !== 'completed') throw Error(status)
@@ -1012,6 +1156,15 @@ export class Host {
     if (this.current(j)?.undelivered.length) {
       this.db.queue('delivery', id, ref)
       return
+    }
+    if (final.answers) {
+      const trigger = this.db.triggers.get(final.answers)
+      if (
+        !trigger ||
+        !this.engine.authorization.accepts(trigger) ||
+        !followupOwners(trigger, this.db).includes(id)
+      )
+        return
     }
     if (this.current(j))
       this.engine.report(

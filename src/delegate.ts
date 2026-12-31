@@ -70,17 +70,29 @@ export class Delegation {
     db.set('delegates:' + id, finding.id, finding)
     let turn = ''
     let answer = ''
+    // Codex may forward an item before the matching turn/start RPC response.
+    // Keep the latest substantive answer per turn, never a commentary or an old turn.
+    const early = new Map<string, string>()
     const message = (method: string, p: any) => {
       if (
-        p.threadId === finding.thread &&
-        p.turnId === turn &&
-        method === 'item/completed' &&
-        p.item?.type === 'agentMessage' &&
-        p.item.phase !== 'commentary'
+        signal.aborted ||
+        p.threadId !== finding.thread ||
+        method !== 'item/completed' ||
+        p.item?.type !== 'agentMessage' ||
+        p.item.phase === 'commentary' ||
+        typeof p.turnId !== 'string' ||
+        !p.turnId ||
+        typeof p.item.text !== 'string'
       )
-        answer = String(p.item.text ?? '')
-          .trim()
-          .slice(0, 4000)
+        return
+      const text = p.item.text.trim().slice(0, 4000)
+      if (!text) return
+      if (turn) {
+        if (turn === p.turnId) answer = text
+        return
+      }
+      early.set(p.turnId, text)
+      if (early.size > 16) early.delete(early.keys().next().value!)
     }
     const cancel = () => {
       if (turn)
@@ -113,6 +125,8 @@ export class Delegation {
           JSON.stringify({ scope: this.scope, task }),
         (t) => {
           turn = t
+          answer = early.get(t) ?? ''
+          early.clear()
           if (signal.aborted) cancel()
         },
         { signal },

@@ -32,3 +32,9 @@ export interface ThreadContext<C> {
     config: C,
   ): Promise<ContextPart>
 }
+
+// Read-only subset of the upstream TriggerContext. No image downloads.
+export interface TriggerContext {
+  readonly messageId: string
+  read(commands: Commands, part: ContextPartName, cursor?: string): Promise<ContextPart>
+}
