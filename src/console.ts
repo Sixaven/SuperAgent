@@ -1,4 +1,5 @@
 import { history, trace, sourceHealth } from './history.ts'
+import { stopFollowup } from './followup-stop.ts'
 import { link, mail } from './inbox.ts'
 import { showCheckpoint } from './handoff.ts'
 import type { Finding } from './delegate.ts'
@@ -246,7 +247,9 @@ export async function command(h: Host, line: string) {
         const message = local(text, randomUUID())
         h.engine.receive(message)
         h.engine.attach(t.id, message.id)
+        stopFollowup(h.engine, db, message.id)
       })
+      if (h.get(t.id).ended?.outcome === 'stopped') return '已停止工单'
       await h.steer(t.id)
       return '已登记补充要求'
     }

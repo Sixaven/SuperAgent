@@ -219,3 +219,125 @@ test.each([true, false])(
     expect(started).toHaveBeenCalledTimes(1)
   },
 )
+
+// Audit H. Run the actual Server.run listener, including late events from an old turn.
+test.each(['completed', 'inProgress', 'offline', 'hung', 'late', 'noticeOnly'] as const)(
+  'committed assessment releases main independently of Eval, history=%s',
+  async (mode) => {
+    const { db, h, server } = fixture()
+    db.set('routerTools', 'main', 5)
+    const open = vi.fn(async () => 'replacement')
+    Object.assign(server, { open, run: Server.prototype.run, approvals: new Map() })
+    let turns = 0
+    let resolve!: (data: any) => void
+    server.call.mockImplementation(async (method, params) => {
+      if (method === 'turn/start') return { turn: { id: 'turn-' + ++turns } }
+      if (method === 'thread/read') {
+        if (mode === 'offline') throw Error('offline')
+        if (mode === 'hung' || mode === 'late')
+          return new Promise((ok) => {
+            resolve = ok
+          })
+        return { thread: { id: params.threadId, turns: [{ id: 'turn-1', status: mode }] } }
+      }
+      return {}
+    })
+    const flush = () => new Promise<void>((ok) => setImmediate(ok))
+    const end = (threadId: string, id: string) =>
+      server.emit('event', 'turn/completed', { threadId, turn: { id, status: 'completed' } })
+    const ignore = (key: string, id: string, turn: string) =>
+      server.handlers.get(key)(
+        'orchestrator_route_batch',
+        { decisions: [{ trigger_id: id, kind: 'ignore', reason: 'nothing requested' }] },
+        turn,
+      )
+    const job = accepted(h)
+    h.submit('first', 'first')
+    await flush()
+    await ignore(thread, 'first', 'turn-1')
+    if (mode !== 'noticeOnly') h.submit('second', 'second')
+    h.engine.report(job.id, { state: 'waiting', summary: 'notice' })
+    h.tick()
+    expect(h.busy.has('main')).toBe(true)
+    expect(server.call.mock.calls.map(([m]) => m)).toEqual(['turn/start'])
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    try {
+      vi.advanceTimersByTime(31000)
+      h.tick()
+      h.tick()
+      await flush()
+      if (mode === 'hung') await vi.advanceTimersByTimeAsync(3100)
+      if (mode === 'late') end(thread, 'turn-1')
+      await flush()
+      expect(h.busy.has('main')).toBe(false)
+      expect(db.list('inflight')).toEqual([])
+      if (mode === 'noticeOnly') {
+        h.tick()
+        await db.effects.idle('relay')
+        expect(mail(db)).toEqual([])
+        expect(server.call).toHaveBeenCalledWith(
+          'thread/inject_items',
+          expect.objectContaining({ threadId: 'replacement' }),
+        )
+        expect(turns).toBe(1)
+        return
+      }
+      expect(db.list<Job>('queue').map((j) => j.id)).toEqual(['second'])
+      expect(db.decisions.byThread('local:first')).toHaveLength(1)
+      expect(server.call.mock.calls.filter(([m]) => m === 'thread/read')).toHaveLength(1)
+      h.tick()
+      await flush()
+      const current = mode === 'completed' || mode === 'late' ? thread : 'replacement'
+      expect(h.assessing?.thread).toBe(current)
+      expect(mail(db)).toEqual([])
+      if (mode === 'late' || mode === 'hung') resolve({})
+      end(thread, 'turn-1')
+      await flush()
+      expect(h.assessing?.turn).toBe('turn-2')
+      await ignore(current, 'second', 'turn-2')
+      end(current, 'turn-2')
+      await flush()
+      expect(h.busy.size).toBe(0)
+      expect(db.decisions.byThread('local:first')).toHaveLength(1)
+      expect(db.decisions.byThread('local:second')).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  },
+)
+
+test('a /tell stop only reaches its explicitly selected worker', async () => {
+  const { h } = fixture()
+  const { id } = accepted(h)
+  const { command } = await import('../src/console.ts')
+  expect(await command(h, '/tell ' + id + ' stop')).toContain('已停止')
+  expect(h.get(id).ended?.outcome).toBe('stopped')
+})
+
+test('legacy follow-up receipt is reconciled with its original envelope', async () => {
+  const { db, h, server } = fixture()
+  accepted(h)
+  h.engine.receive(local('more', 'follow', 'original'))
+  const [relay] = mail(db)
+  const { envelope, relayId } = await import('../src/inbox.ts')
+  const clientId = relayId(relay)
+  const dir = mkdtempSync(join(tmpdir(), 'legacy-'))
+  dirs.push(dir)
+  const path = join(dir, 'rollout-' + thread + '.jsonl')
+  const text = clientId + '\n' + envelope([relay], true)
+  expect(text).toContain('orchestrator_route')
+  expect(envelope([relay])).not.toContain('orchestrator_route')
+  writeFileSync(
+    path,
+    JSON.stringify({
+      type: 'response_item',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] },
+    }) + '\n',
+  )
+  db.set('sending', clientId, { thread })
+  server.call.mockResolvedValue({ thread: { id: thread, path, turns: [] } })
+  db.effects.start()
+  await db.effects.idle()
+  expect(server.call.mock.calls.map(([m]) => m)).toEqual(['thread/read'])
+  expect(mail(db)).toEqual([])
+})

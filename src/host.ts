@@ -1,3 +1,4 @@
+import { handedOff, readByWorker } from './wakeup.ts'
 import { registerPrompts, policies } from './history.ts'
 import { instructions } from './prompts.ts'
 import { applyBatch, batchRoute, applyLegacy } from './routing.ts'
@@ -47,6 +48,7 @@ const report = tool(
     summary: str,
   },
 )
+type MainTurn = { job: Job; thread: string; turn: string; cancel: AbortController }
 export class Host {
   engine
   readonly promptRevision: number
@@ -270,21 +272,56 @@ export class Host {
     }
     return thread
   }
-  assessing?: { job: Job; thread: string; turn: string; cancel: AbortController }
+  assessing?: MainTurn
+  private finishing?: MainTurn & { deadline: number; checking?: boolean }
+  private retireMain(pending: MainTurn, reuse = false) {
+    pending.cancel.abort()
+    if (reuse) return
+    if (this.threads.get('main') === pending.thread) this.threads.delete('main')
+    if (this.db.get('session', 'main') === pending.thread) this.db.remove('session', 'main')
+    void this.server
+      .call('turn/interrupt', { threadId: pending.thread, turnId: pending.turn })
+      .catch((e) => this.db.log(pending.job.id, String(e)))
+  }
+  private async reconcileMain(pending: MainTurn) {
+    // The Eval was released by the committed decision. Bound the history lookup
+    // independently of the App Server RPC timeout and never replay the decision.
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let completed = false
+    try {
+      const result = await Promise.race([
+        this.server.call('thread/read', { threadId: pending.thread, includeTurns: true }),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), 3000)
+        }),
+      ])
+      const thread = result?.thread
+      const last = Array.isArray(thread?.turns) && thread.turns.at(-1)
+      completed =
+        thread?.id === pending.thread && last?.id === pending.turn && last.status === 'completed'
+    } catch {
+      // An unknown outcome must not admit a new turn on the same thread.
+    } finally {
+      clearTimeout(timer)
+    }
+    if (this.finishing !== pending) return
+    this.finishing = undefined
+    this.retireMain(pending, completed)
+    this.db.log(pending.job.id, completed ? '主轮次已核实完成' : '主轮次收尾超时，隔离原线程')
+  }
   tick() {
     if (this.closing) return
     this.engine.evaluateDue()
-    // Evals owns the deadline and requeue budget. Release the single assessor
-    // slot even when App Server never sends turn/completed for the expired turn.
+    // Evals owns the pre-decision deadline and requeue budget.
     const pending = this.assessing
     if (pending && this.engine.candidate(pending.job.id)?.evalId !== pending.job.ref) {
       this.assessing = undefined
-      this.threads.delete('main')
-      this.db.remove('session', 'main')
-      pending.cancel.abort()
-      void this.server
-        .call('turn/interrupt', { threadId: pending.thread, turnId: pending.turn })
-        .catch((e) => this.db.log(pending.job.id, String(e)))
+      this.retireMain(pending)
+    }
+    const closing = this.finishing
+    if (closing && !closing.checking && Date.now() >= closing.deadline) {
+      closing.checking = true
+      void this.reconcileMain(closing)
     }
     const jobs = this.db
       .list<Job>('queue')
@@ -408,7 +445,7 @@ export class Host {
     const c = this.engine.candidate(j.id)
     if (!c || c.evalId !== j.ref) return
     // Observe-only candidates never enter a model turn or reach tools with side effects.
-    const requests = this.engine.authorization.requests(c)
+    let requests = this.engine.authorization.requests(c)
     if (c.strength === 'inferred' || !requests.length) {
       this.engine.decide(j.id, { kind: 'ignore', evalId: j.ref, reason: '仅观察，未收到明确授权' })
       return
@@ -421,6 +458,8 @@ export class Host {
       () => this.engine.candidate(j.id)?.evalId === j.ref,
     )
     if (this.engine.candidate(j.id)?.evalId !== j.ref) return
+    requests = this.engine.authorization.requests(c)
+    if (!requests.length) return
     const cards = [c]
     const operator = (t: (typeof requests)[number]) =>
       t.source === 'local' && t.actor.id === 'operator'
@@ -449,7 +488,15 @@ export class Host {
     const pending = queued.findIndex((r) => this.db.get('sending', relayId(r)))
     const batch = pending < 0 ? queued : queued.slice(0, pending)
     const clientUserMessageId = this.delivery.prepareBatch(thread, j.ref, batch)
+    const cancel = new AbortController()
     let decided = false
+    const committed = () => {
+      decided = true
+      if (this.assessing?.cancel === cancel) {
+        this.finishing = { ...this.assessing, deadline: Date.now() + 30000 }
+        this.assessing = undefined
+      }
+    }
     let turnId = ''
     this.server.handlers.set(thread, async (name, d, turn) => {
       if (!turnId || turn !== turnId || decided || this.engine.candidate(j.id)?.evalId !== j.ref)
@@ -460,22 +507,17 @@ export class Host {
         const result = applyBatch(this.engine, cards, d.decisions, this.db, (id) =>
           context.deliver(this.engine, id),
         )
-        if (result.decided) {
-          decided = true
-          this.assessing = undefined
-        }
+        if (result.decided) committed()
         return JSON.stringify(result.results)
       }
       if (name !== 'orchestrator_route') throw Error('无效路由')
       const receipt = applyLegacy(this.engine, c, d, this.db, (id) =>
         context.deliver(this.engine, id),
       )
-      decided = true
-      this.assessing = undefined
+      committed()
       this.db.log(j.id, receipt.decision + ' ' + d.reason)
       return JSON.stringify(receipt)
     })
-    const cancel = new AbortController()
     try {
       await this.server.run(
         thread,
@@ -518,8 +560,11 @@ export class Host {
         { signal: cancel.signal, clientUserMessageId },
       )
       if (!decided) throw Error('主会话没有提交决策')
+    } catch (error) {
+      if (!decided || !cancel.signal.aborted) throw error
     } finally {
-      this.assessing = undefined
+      if (this.assessing?.cancel === cancel) this.assessing = undefined
+      if (this.finishing?.cancel === cancel) this.finishing = undefined
       this.server.handlers.delete(thread)
     }
   }
@@ -655,6 +700,23 @@ export class Host {
     await this.delivery.reconcile(id, ref)
     t = this.current(j)
     if (!t) return
+    // DSH injects collected job exits silently. Codex receives them with the
+    // next human delivery, under its existing durable input receipt.
+    const deferred = this.db.get<string[]>('backgroundFindings', ref)
+    if (
+      deferred?.length &&
+      this.inputs(t, t.undelivered).some(
+        (input) => input.kind === 'trigger' && input.human && !input.context,
+      )
+    ) {
+      t = this.db.atomic(() => {
+        const updated = this.engine.note(id, deferred.join('\n'))
+        this.db.remove('backgroundFindings', ref)
+        // The current delivery includes the note and all preceding inputs.
+        this.db.remove('queue', 'delivery:' + ref)
+        return updated
+      })
+    }
     const ids = t.undelivered
     if (j.kind === 'delivery' && !ids.length && !this.db.get('retry', ref)) return
     const changes = this.inputs(t, ids)
@@ -671,6 +733,7 @@ export class Host {
     const delegation = new Delegation(this.server, this.db, id, active, w.path, t.mandate.scope)
     active.delegation = delegation
     let pendingBackground: Promise<string> | undefined
+    let readAtQuestion: Map<string, string> | undefined
     this.server.handlers.set(thread, async (name, d, turn) => {
       if (!active.turn || turn !== active.turn || active.stopping || !this.current(j))
         throw Error('过期的执行轮次')
@@ -707,6 +770,7 @@ export class Host {
             question: saved.human_action || null,
             askedBy: saved.question_for_trigger_id || undefined,
           })
+          readAtQuestion = saved.human_action ? readByWorker(this.get(id)) : undefined
           this.db.set('handoff', id, { ...saved, ref, turn, at: new Date().toISOString() })
           if (!delegation.pending && !active.children.size) this.phase(j, 'handoff')
           this.db.log(id, '交接已保存 ' + saved.next)
@@ -808,7 +872,7 @@ export class Host {
           routingNote: this.db.get<{ note?: string }>('routing', id)?.note,
           changes,
           related: offers,
-          continuation: continuation(this.db, t, j),
+          continuation: continuation(this.db, t, j, this.engine.authorization),
         })
     try {
       this.phase(j, 'executing')
@@ -837,6 +901,10 @@ export class Host {
       active.turn = undefined
       if (pendingBackground) {
         active.background = true
+        // As in DshExecutor.handOff, cancel outstanding subagents on handoff.
+        // Finished rows remain available even if other children are interrupted.
+        const stored = this.current(j)
+        if (!stored || handedOff(stored, readAtQuestion)) delegation.stop()
         const findings = await pendingBackground
         active.wake = '后台委派已结束。以下结论仅作参考，请汇总核验后继续原任务。' + findings
       }
@@ -871,13 +939,22 @@ export class Host {
     }
     this.engine.turnEnded(id, ref)
     if (active.wake) {
+      const wake = active.wake
       this.db.atomic(() => {
+        const stored = this.current(j)
+        if (!stored) return
+        if (handedOff(stored, readAtQuestion)) {
+          const collected = this.db.get<string[]>('backgroundFindings', ref) ?? []
+          if (!collected.includes(wake))
+            this.db.set('backgroundFindings', ref, [...collected, wake])
+          this.db.log(id, '后台结果已留存，等待人工输入')
+          return
+        }
         this.engine.report(id, {
           state: 'progress',
           summary: '后台活动完成，准备恢复执行',
-          question: null,
         })
-        this.engine.note(id, active.wake!)
+        this.engine.note(id, wake)
         this.db.log(id, '后台结果已入队')
       })
       return

@@ -1,3 +1,4 @@
+import type { Authorization } from './authorization.ts'
 import { z } from 'zod'
 import { tool } from './codex.ts'
 import { latestReport, type Ticket } from './core/index.ts'
@@ -19,7 +20,7 @@ export const checkpoint = z.object({
   question_for_trigger_id: text,
 })
 export type Snapshot = z.infer<typeof checkpoint> & { ref: string; at: string; turn: string }
-export function continuation(db: Store, t: Ticket, j: Job) {
+export function continuation(db: Store, t: Ticket, j: Job, authorization: Authorization) {
   const retry = db.get<Retry>('retry', j.ref)
   const saved = db.get<Snapshot>('handoff', t.id)
   const previous = t.assignments.at(-2)
@@ -36,7 +37,9 @@ export function continuation(db: Store, t: Ticket, j: Job) {
         db.triggers.disposition(i.triggerId)?.handbacks?.some((h) => h.ticketId === t.id)
       )
         return []
-      return [{ triggerId: i.triggerId, text: db.triggers.get(i.triggerId)?.text.slice(0, 1500) }]
+      const trigger = db.triggers.get(i.triggerId)
+      if (!trigger || !authorization.accepts(trigger)) return []
+      return [{ triggerId: i.triggerId, text: trigger.text.slice(0, 1500) }]
     })
     .slice(-5)
   return {

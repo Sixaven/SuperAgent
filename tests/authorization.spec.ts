@@ -257,3 +257,85 @@ test('legacy ambiguous mandates are stopped, legacy local tickets do not gain pu
   expect(next.get(localId).ended).toBeUndefined()
   expect(next.engine.authorization.canPublish(next.get(localId))).toBe(false)
 })
+
+import { continuation } from '../src/handoff.ts'
+import { mail, relayId } from '../src/inbox.ts'
+
+function reviewBatch() {
+  const opts = settings(['alice', 'bob'])
+  const h = host(opts)
+  const id = accept(h, local('local task', 'a'))
+  const job = h.db.list<Job>('queue').find((j) => j.id === id)!
+  h.db.remove('queue', job.key)
+  h.engine.assignmentStarted(id, job.ref)
+  h.engine.bindThread(id, { source: 'github', id: '4' }, true)
+  const github = new Github(h, opts.github!, 'fixture')
+  const reviews = ['alice', 'bob'].map((login, i) => {
+    const msg = commentTrigger(
+      {
+        id: 3 + i,
+        body: 'private-' + login,
+        user: { login },
+        created_at: new Date().toISOString(),
+      },
+      { number: 4, isPr: true },
+      'conversation',
+      'robot',
+    )
+    github.ingest(msg)
+    return msg
+  })
+  h.db.set('handoff', id, { ref: job.ref })
+  return { h, job, id, reviews }
+}
+
+test.each([true, false])(
+  'L: revocation filters pending notices and continuation on restart, previously read=%s',
+  (read) => {
+    const { h, job, id, reviews } = reviewBatch()
+    const ids = h.get(id).undelivered
+    const token = h.delivery.begin(id, job.ref, 'thread', ids, 'start')
+    if (read) h.delivery.confirm('thread', token, true)
+    const next = host(settings(['bob']), h.db)
+    const projection = JSON.stringify(next.inputs(next.get(id), ids))
+    expect(projection).not.toContain('private-alice')
+    expect(projection).toContain('private-bob')
+    if (!read) next.delivery.confirm('thread', token, true)
+    const t = next.get(id)
+    expect(
+      t.inputs.find((i) => i.kind === 'trigger' && i.triggerId === reviews[0].id),
+    ).toMatchObject({ readAt: read ? expect.any(String) : null })
+    const recent = continuation(next.db, t, job, next.engine.authorization)!.recent
+    expect(recent.map((i) => i.text)).toEqual(['private-bob'])
+    expect(next.db.effects.pending('relay', 'followup:' + reviews[0].id)).toBe(false)
+    expect(JSON.stringify(mail(next.db))).not.toContain('private-alice')
+    expect(JSON.stringify(mail(next.db))).toContain('private-bob')
+    expect(next.db.triggers.get(reviews[0].id)?.text).toContain('private-alice')
+    next.engine.authorization.update(settings(['alice', 'bob']))
+    expect(JSON.stringify(next.inputs(next.get(id), ids))).not.toContain('private-alice')
+  },
+)
+
+// Upstream tests/delivery.spec.ts: cancellation while loading history.
+test('revocation while reconciling a relay skips injection and unblocks the next notice', async () => {
+  const { h } = reviewBatch()
+  const db = h.db
+  const first = mail(db)[0]
+  db.set('session', 'main', 'main')
+  h.threads.set('main', 'main')
+  db.set('sending', relayId(first), { thread: 'main', batch: 'batch' })
+  const injected: string[] = []
+  h.server.call = async (method, args) => {
+    if (method === 'thread/read') {
+      h.engine.authorization.update(settings(['bob']))
+      return { thread: { id: 'main', turns: [] } }
+    }
+    injected.push(JSON.stringify(args))
+  }
+  db.effects.start()
+  await db.effects.idle('relay')
+  expect(injected).toHaveLength(1)
+  expect(injected[0]).toContain('private-bob')
+  expect(db.get('sending', relayId(first))).toBeTruthy()
+  expect(mail(db)).toHaveLength(0)
+})

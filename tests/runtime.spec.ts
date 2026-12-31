@@ -1305,3 +1305,116 @@ test('router upgrades to batch-only registration and keeps the routing note sepa
     db.db.close()
   }
 })
+
+// Adapted from upstream tests/runtime-concurrency.spec.ts handsOff, with
+// Codex read-only delegation and a persisted note in place of DSH injection.
+test.each(['result-first', 'answer-first', 'stop', 'interrupt-child'])(
+  'preserves the human handoff when background work ends (%s)',
+  async (order) => {
+    const { db, h, id, job, server } = accepted()
+    const prepare = vi
+      .spyOn(ws, 'prepare')
+      .mockResolvedValue({ path: 'demo', branch: 'test', base: 'base', target: 'main', id })
+    vi.spyOn(h, 'drain').mockResolvedValue()
+    server.open = async (_cwd, _tools, write) => (write ? 'worker' : 'child')
+    server.call = vi.fn(async () => ({}))
+    let turns = 0
+    let interrupted = false
+    server.run = async (thread, prompt, start, options) => {
+      start!('turn')
+      if (thread === 'child') {
+        if (order === 'interrupt-child') {
+          await new Promise<void>((resolve) =>
+            options?.signal?.addEventListener(
+              'abort',
+              () => {
+                interrupted = true
+                resolve()
+              },
+              { once: true },
+            ),
+          )
+        }
+        for (let i = 0; i < 2; i++) {
+          server.emit('event', 'item/completed', {
+            threadId: thread,
+            turnId: 'turn',
+            item: { type: 'agentMessage', text: 'child finding' },
+          })
+        }
+        return 'completed'
+      }
+      const call = server.handlers.get(thread)!
+      const checkpoint = (question: string) =>
+        call(
+          'orchestrator_handoff',
+          {
+            completed: 'checked',
+            evidence: 'report',
+            next: 'choose',
+            human_action: question,
+            question_for_trigger_id: '',
+          },
+          'turn',
+        )
+      if (++turns === 1) {
+        await checkpoint('A or B?')
+        await call('orchestrator_background', { tasks: ['inspect'] }, 'turn')
+      } else {
+        expect(prompt).toContain('A or B?')
+        expect(prompt).toContain('choose B')
+        expect(prompt.match(/child finding/g)).toHaveLength(1)
+        expect(h.get(id).attention?.question).toBe('A or B?')
+        await checkpoint('')
+      }
+      await call('orchestrator_report', { state: 'waiting', summary: 'waiting' }, 'turn')
+      return 'completed'
+    }
+    try {
+      if (order === 'answer-first') {
+        vi.mocked(h.drain).mockImplementationOnce(async () => {
+          await command(h, '/tell ' + id + ' choose B')
+        })
+      }
+      db.set('queue', job.key, job)
+      h.tick()
+      await vi.waitFor(() => expect(h.busy.has(id)).toBe(false))
+      expect(turns).toBe(1)
+      expect(h.get(id).attention?.question).toBe('A or B?')
+      expect(db.get('backgroundFindings', job.ref)).toHaveLength(1)
+      expect(h.get(id).assignments.at(-1)?.report).toMatchObject({
+        state: 'progress',
+        summary: 'checked',
+      })
+      if (order !== 'answer-first') expect(db.list('queue')).toEqual([])
+      if (order === 'interrupt-child') {
+        expect(interrupted).toBe(true)
+        return
+      }
+      if (order === 'stop') {
+        await command(h, '/stop ' + id)
+        h.tick()
+        expect(h.get(id).ended?.outcome).toBe('stopped')
+        expect(db.list('queue')).toEqual([])
+        expect(turns).toBe(1)
+        return
+      }
+      if (order === 'result-first') {
+        await h.init()
+        await command(h, '/tell ' + id + ' choose B')
+      }
+      expect(db.list('queue')).toHaveLength(1)
+      h.tick()
+      await vi.waitFor(() => expect(h.busy.has(id)).toBe(false))
+      expect(turns).toBe(2)
+      expect(h.get(id).attention).toBeUndefined()
+      expect(h.get(id).undelivered).toEqual([])
+      expect(db.get('backgroundFindings', job.ref)).toBeUndefined()
+      expect(db.list('queue')).toEqual([])
+    } finally {
+      prepare.mockRestore()
+      await db.effects.drain()
+      db.db.close()
+    }
+  },
+)

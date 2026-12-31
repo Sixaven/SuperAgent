@@ -143,7 +143,24 @@ export class Authorization {
           }))
           this.db.set('authorization', 'current', next.settings)
         }
+        // Recheck persisted follow-ups on restart too. The original trigger remains audit evidence.
+        const withdraw = (id: string) => {
+          const trigger = this.db.triggers.get(id)
+          if (trigger && (!trigger.human || this.accepts(trigger))) return false
+          if (!this.db.get('withdrawn', id)) this.db.set('withdrawn', id, true)
+          return true
+        }
+        for (const relay of this.db.list<{ id: string }>('inbox')) {
+          if (!relay.id.startsWith('followup:') || !withdraw(relay.id.slice('followup:'.length)))
+            continue
+          this.db.effects.cancel('relay', relay.id)
+          this.db.remove('inbox', relay.id)
+          // Keep an uncertain sending receipt for audit, without a replayable payload.
+        }
         for (const t of this.db.tickets.open()) {
+          for (const input of t.inputs) {
+            if (input.kind === 'trigger' && input.human) withdraw(input.triggerId)
+          }
           if (!this.permits(t)) {
             this.db.log(t.id, '授权复核未通过，停止工单')
             this.engine.stopTicket(t.id, '授权已失效，请重新提交')
@@ -183,7 +200,12 @@ export class Authorization {
     })
   }
   accepts(t: Trigger) {
-    return t.actor.source === t.source && t.human && !!allowedSender(this.active.settings, t.actor)
+    return (
+      !this.db.get('withdrawn', t.id) &&
+      t.actor.source === t.source &&
+      t.human &&
+      !!allowedSender(this.active.settings, t.actor)
+    )
   }
   record(t: Trigger) {
     if (this.active.target) this.db.set('publishGrant', t.id, this.active.target)

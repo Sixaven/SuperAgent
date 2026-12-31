@@ -61,7 +61,7 @@ function fixture(options) {
     'G',
     observed,
     'direct Engine decision',
-    e.decide('stop', { kind: 'stop', ticketId: id, reason: 'requested' }).kind,
+    observed.ended ? 'already stopped' : e.decide('stop', { kind: 'stop', ticketId: id, reason: 'requested' }).kind,
   )
   await close()
 }
@@ -192,7 +192,7 @@ for (const early of [true, false]) {
   console.log('L', {
     authorized: e.authorization.accepts(m),
     normal: has(sent),
-    recent: has(continuation(db, h.get(id), job).recent),
+    recent: has(continuation(db, h.get(id), job, e.authorization).recent),
     inbox: has(mail(db)),
   })
   await close()

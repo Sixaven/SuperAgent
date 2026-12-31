@@ -74,19 +74,22 @@ export class AgentDelivery {
           const thread = await h.session('main', h.repo, false)
           const clientId = relayId(relay)
           const text = clientId + '\n' + envelope([relay])
-          const previous = db.get<{ thread: string; batch?: string }>('sending', clientId)
+          const previous = db.get<{ thread: string; batch?: string; format?: number }>(
+            'sending',
+            clientId,
+          )
           const seen =
             previous?.thread === thread &&
             (await holds(
               h.server,
               thread,
               previous.batch ?? clientId,
-              previous.batch ? undefined : text,
+              previous.batch ? undefined : clientId + '\n' + envelope([relay], !previous.format),
             ))
           if (db.get<Relay>('inbox', id)?.text !== relay.text) return
           if (h.threads.get('main') !== thread || h.closing) throw Error('主线程已替换或正在关闭')
           if (!seen) {
-            db.set('sending', clientId, { thread })
+            db.set('sending', clientId, { thread, format: 2 })
             await h.server.call('thread/inject_items', {
               threadId: thread,
               items: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text }] }],
@@ -106,7 +109,13 @@ export class AgentDelivery {
       },
       {
         ordered: true,
-        limit: () => (!h.closing && !h.busy.has('main') && db.get('session', 'main') ? 1 : 0),
+        // A quarantined router has a tool version but no reusable thread.
+        limit: () =>
+          !h.closing &&
+          !h.busy.has('main') &&
+          (db.get('session', 'main') || db.get('routerTools', 'main'))
+            ? 1
+            : 0,
       },
     )
     // Upgrade pending inbox snapshots created before Effects was introduced.
@@ -136,7 +145,14 @@ export class AgentDelivery {
       if (t && !t.ended && latestAssignment(t)?.id === r.ref) {
         if (read) {
           engine.inputsDelivered(r.id, r.ref, r.ids)
-          engine.inputsRead(r.id, r.ids)
+          // A placeholder consumes the queue entry, never the person's message.
+          const readable = r.ids.filter((id) => {
+            const input = t.inputs.find((i) => i.id === id)
+            if (input?.kind !== 'trigger' || !input.human) return true
+            const trigger = db.triggers.get(input.triggerId)
+            return !!trigger && engine.authorization.accepts(trigger)
+          })
+          engine.inputsRead(r.id, readable)
         }
       }
       if (read || !t || t.ended || latestAssignment(t)?.id !== r.ref)
