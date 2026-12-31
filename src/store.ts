@@ -85,6 +85,12 @@ export class Store implements Repositories {
   remove(bucket: string, id: string) {
     this.db.prepare('delete from records where bucket=? and id=?').run(bucket, id)
   }
+  keys(bucket: string, prefix = '') {
+    return this.db
+      .prepare('select id from records where bucket=? and substr(id,1,length(?))=? order by rowid')
+      .all(bucket, prefix, prefix)
+      .map((row) => String(row.id))
+  }
   list<T>(bucket: string): T[] {
     return this.db
       .prepare('select body from records where bucket=? order by rowid')

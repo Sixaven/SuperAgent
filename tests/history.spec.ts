@@ -1,6 +1,7 @@
 import { test, expect } from 'vitest'
 import { EventEmitter } from 'node:events'
 import type { Server } from '../src/codex.ts'
+import { config } from '../src/github.ts'
 import { Host } from '../src/host.ts'
 import { Store, type Job } from '../src/store.ts'
 import { local } from '../src/engine.ts'
@@ -81,4 +82,43 @@ test('pinned DeepSeek cards, notices and transport examples', () => {
   ])
   expect(transient(Object.assign(Error('error'), { code: 'EAI_AGAIN' }))).toBe(true)
   expect(transient('HTTP 505')).toBe(false)
+})
+
+test('policy history identifies individual allowlist changes', async () => {
+  const { db, h } = fixture()
+  try {
+    for (const allowed of [
+      ['alice', 'bob'],
+      ['bob', 'charlie'],
+    ])
+      h.engine.authorization.update(
+        config.parse({ github: { repository: 'org/demo', account: 'bot', allowed } }),
+      )
+    expect(JSON.parse(await command(h, '/policies 3')).changes).toEqual([
+      { code: 'sourceRowsAdded', source: 'github', field: 'allowed', items: ['charlie'] },
+      { code: 'sourceRowsRemoved', source: 'github', field: 'allowed', items: ['alice'] },
+    ])
+  } finally {
+    db.db.close()
+  }
+})
+
+test('stream status reports replay boundary and effective delay without leaking error bodies', async () => {
+  const { db } = fixture()
+  try {
+    const { sourceHealth } = await import('../src/history.ts')
+    db.set('githubStream', 'thread:1:review', {
+      cursor: 'saved',
+      attempts: 1,
+      due: 2000,
+      error: 'secret',
+    })
+    const line = sourceHealth(db, { next: 1000, limitedUntil: 3000 })
+    expect(line).toContain(
+      'thread:1:review 游标 saved 连续失败 1 次，复查 1970-01-01T00:00:03.000Z',
+    )
+    expect(line).not.toContain('secret')
+  } finally {
+    db.db.close()
+  }
 })

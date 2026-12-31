@@ -1,4 +1,5 @@
 // SettingsVersion and PromptVersion adapted from DeepSeek 8c32a9d app/{store,prompts}.ts.
+import { changes } from './changes.ts'
 import type { Store } from './store.ts'
 import type { Settings } from './policy.ts'
 import { Versions, record, family, type Key } from './versions.ts'
@@ -28,11 +29,7 @@ function versions<V extends { revision: number }>(db: Store, bucket: string) {
     atomic: <T>(fn: () => T) => db.atomic(fn),
     get: <T>(key: Key<T>) => db.get<T>(bucket, key),
     set: <T>(key: Key<T>, value: T) => db.set(bucket, key, value),
-    keys: <T>(group: { prefix: string }) =>
-      db.db
-        .prepare('select id from records where bucket=? and id glob ?')
-        .all(bucket, group.prefix + '*')
-        .map((row) => String(row.id) as Key<T>),
+    keys: <T>(group: { prefix: string }) => db.keys(bucket, group.prefix) as Key<T>[],
   }
   return new Versions<V>(store, record<number>('revision'), family<V, [number]>('v:'))
 }
@@ -56,6 +53,14 @@ export function history(db: Store, kind: string, id?: string) {
   if (id) {
     const entry = archive.get(Number(id))
     if (!entry) throw Error('版本不存在')
+    if ('settings' in entry) {
+      const previous = policies(db).get(entry.revision - 1)
+      return JSON.stringify(
+        { ...entry, changes: previous ? changes(previous.settings, entry.settings) : [] },
+        null,
+        2,
+      )
+    }
     return JSON.stringify(entry, null, 2)
   }
   return archive
@@ -85,6 +90,7 @@ export function trace(db: Store, t: Ticket) {
     policy?: number
   }>('turn', t.id)
   return [
+    '准入策略 ' + t.mandate.policyVersion + '  依据 ' + t.mandate.basis.via,
     '当前执行 ' + (ref ?? '无') + '  线程 ' + (thread ?? '无'),
     turn &&
       '上次启动 ' +
@@ -100,7 +106,7 @@ export function trace(db: Store, t: Ticket) {
     '待投 ' +
       t.undelivered.length +
       '  已读 ' +
-      t.inputs.filter((i) => i.kind === 'trigger' && i.readAt).length,
+      t.inputs.filter((i) => i.kind === 'trigger' && readTime(i)).length,
     ...db
       .list<Receipt>('sendingWorker')
       .filter((r) => r.id === t.id)
@@ -120,7 +126,7 @@ export function trace(db: Store, t: Ticket) {
           i.id,
           i.kind,
           ...(i.kind === 'trigger'
-            ? [i.deliveredTo ?? '尚未投递', i.readAt ?? '未读']
+            ? [i.deliveredTo ?? '尚未投递', readTime(i) ?? '未读']
             : [t.undelivered.includes(i.id) ? '待投' : '已投递']),
         ].join('  '),
       ),
@@ -141,4 +147,34 @@ export function trace(db: Store, t: Ticket) {
   ]
     .filter(Boolean)
     .join('\n')
+}
+
+function readTime(input: Extract<Ticket['inputs'][number], { kind: 'trigger' }>) {
+  return input.readAt === undefined ? input.deliveredAt : input.readAt
+}
+export function sourceHealth(
+  db: Store,
+  hub?: Pick<import('./github.ts').Github, 'next' | 'limitedUntil'>,
+) {
+  if (!hub) return ''
+  const due = Math.max(hub.next, hub.limitedUntil)
+  const ids = db.keys('githubStream')
+  const lines = ids.map((id) => {
+    const stream = db.get<import('./sources/round.ts').Stream>('githubStream', id)!
+    return [
+      id,
+      '游标',
+      stream.cursor,
+      stream.attempts
+        ? '连续失败 ' +
+          stream.attempts +
+          ' 次，复查 ' +
+          new Date(Math.max(stream.due, due)).toISOString()
+        : '正常',
+    ].join(' ')
+  })
+  return [
+    'GitHub ' + (due ? '下次轮询 ' + new Date(due).toISOString() : '等待首次轮询'),
+    ...lines,
+  ].join('\n')
 }

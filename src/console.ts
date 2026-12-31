@@ -1,4 +1,4 @@
-import { history, trace } from './history.ts'
+import { history, trace, sourceHealth } from './history.ts'
 import { link, mail } from './inbox.ts'
 import { showCheckpoint } from './handoff.ts'
 import type { Finding } from './delegate.ts'
@@ -53,7 +53,10 @@ export async function command(h: Host, line: string) {
   }
   if (cmd === '/help') return help
   if (cmd === '/policies' || cmd === '/prompts') return history(db, cmd, id)
-  if (cmd === '/health') return h.recovery.health() + '\n投递 ' + JSON.stringify(db.board.all)
+  if (cmd === '/health')
+    return [h.recovery.health(), '投递 ' + JSON.stringify(db.board.all), sourceHealth(db, h.github)]
+      .filter(Boolean)
+      .join('\n')
   if (cmd === '/inbox')
     return (
       mail(db)
@@ -78,15 +81,14 @@ export async function command(h: Host, line: string) {
         '    待审批 ' +
         h.server.approvals.size,
       ...db.tickets.list().map((t) => {
+        const name = db.get<{ name?: string }>('routing', t.id)?.name
         return (
           t.id.slice(0, 8) +
           '  ' +
           status(h, t).padEnd(12) +
           '  ' +
           t.title +
-          (db.get<{ name: string }>('routing', t.id)?.name
-            ? '  [' + db.get<{ name: string }>('routing', t.id)!.name + ']'
-            : '')
+          (name ? '  [' + name + ']' : '')
         )
       }),
     ].join('\n')

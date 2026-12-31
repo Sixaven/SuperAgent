@@ -1,5 +1,17 @@
 [
   {
+    "path": "src/changes.ts",
+    "source": "src/app/settings-history.ts",
+    "name": "same",
+    "hash": "9d0243b7dc41113b12bc2b06d0f564c5a954239dbfeaad55d5272664d790332e"
+  },
+  {
+    "path": "src/changes.ts",
+    "source": "src/app/settings-history.ts",
+    "name": "fieldChanges",
+    "hash": "5f6230bf68dde88b27549df8dac2b0c159d1d50aaeeecbd802bc3f395e237aa3"
+  },
+  {
     "path": "src/versions.ts",
     "source": "src/app/versions.ts",
     "name": "Versions",

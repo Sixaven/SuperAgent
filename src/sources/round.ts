@@ -11,7 +11,7 @@ import { claimPull, observePull, readPull, type Pull } from './github-pull.ts'
 import { cursorAt, pollThreads } from './poll.ts'
 import { sourceContext } from './bridge.ts'
 
-type Stream = { cursor: string; attempts: number; due: number; error?: string }
+export type Stream = { cursor: string; attempts: number; due: number; error?: string }
 type Kind = 'conversation' | 'inline' | 'review'
 export async function round(hub: Github, scheduled = false) {
   const {
