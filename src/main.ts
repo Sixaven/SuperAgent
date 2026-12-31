@@ -72,7 +72,10 @@ async function daemon() {
             h.busy.size ||
             db
               .list<Job>('queue')
-              .some((j) => j.kind === 'stop' || retryAt(db, j.ref) <= Date.now()) ||
+              .some(
+                (j) =>
+                  j.kind === 'stop' || (!h.scheduler.paused && retryAt(db, j.ref) <= Date.now()),
+              ) ||
             polling
           )
             throw Error('仍有任务运行，稍后重试')
@@ -115,7 +118,13 @@ async function daemon() {
       next.github?.account !== settings.github?.account
     )
       throw Error('切换 GitHub 来源或身份需重启后台')
+    if (
+      JSON.stringify([settings.models, settings.promptAppend]) !==
+      JSON.stringify([next.models, next.promptAppend])
+    )
+      throw Error('模型或提示修改需空闲后重启后台')
     h.engine.authorization.update(next)
+    h.scheduler.configure(next.executor?.maxWorkers)
     if (github && next.github) {
       github.cfg = next.github
       h.publish = next.delivery === 'github' ? github.publish.bind(github) : undefined

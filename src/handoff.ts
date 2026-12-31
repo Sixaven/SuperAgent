@@ -26,7 +26,8 @@ export function continuation(db: Store, t: Ticket, j: Job, authorization: Author
   const previous = t.assignments.at(-2)
   const manual = j.kind === 'launch' && previous?.endedReason === 'retried'
   const restart = j.kind === 'launch' && previous?.endedReason === 'hostRestarted'
-  if (!retry && !manual && !restart && !saved && !t.attention) return undefined
+  if (!retry && !manual && !restart && !saved && !t.attention && !db.get('rebuilt', j.ref))
+    return undefined
   const recent = t.inputs
     .flatMap((i) => {
       if (

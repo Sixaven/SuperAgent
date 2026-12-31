@@ -37,14 +37,20 @@ export function reports(db: Store) {
 export class RoutingContext {
   private facts = new Map<string, string>()
   readonly available
-  constructor(private db: Store) {
-    this.available = reports(db)
+  constructor(
+    private db: Store,
+    private permits: (t: Ticket) => boolean = () => true,
+  ) {
+    this.available = reports(db).filter((r) => {
+      const t = db.tickets.get(r.ticket)
+      return t && permits(t)
+    })
   }
   private expanded = new Map<string, string>()
   read(path: string) {
     const relay = this.available.find((r) => r.body.read === path)
     const ticket = relay && this.db.tickets.get(relay.ticket)
-    if (!ticket || !relay || currentRelay(ticket)?.id !== relay.id)
+    if (!ticket || !this.permits(ticket) || !relay || currentRelay(ticket)?.id !== relay.id)
       throw Error('报告不存在或已变化')
     const text = latestReport(ticket)!.summary
     this.expanded.set(ticket.id, text)
@@ -70,7 +76,13 @@ export class RoutingContext {
       if (target === id) continue
       const source = this.db.tickets.get(id)
       const relay = source && currentRelay(source)
-      if (!source || !relay || !this.available.some((r) => r.id === relay.id)) continue
+      if (
+        !source ||
+        !this.permits(source) ||
+        !relay ||
+        !this.available.some((r) => r.id === relay.id)
+      )
+        continue
       const key = target + ':' + relay.id
       if (this.db.get('shared', key)) continue
       engine.note(target, '工单 ' + id + ' 报告摘录（仅供参考） ' + text)

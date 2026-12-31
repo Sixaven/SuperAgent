@@ -1080,6 +1080,8 @@ test('a publishing interruption stays blocked and cannot replay an external acti
   expect(h.get(id).assignments[0].report?.state).toBe('blocked')
   expect(db.list('queue')).toEqual([])
   expect(db.list('retry')).toEqual([])
+  await vi.waitFor(() => expect(h.busy.size).toBe(0))
+  await db.effects.drain()
   db.db.close()
 })
 test('even a 503 during publication cannot schedule a second publication', async () => {
@@ -1418,3 +1420,187 @@ test.each(['result-first', 'answer-first', 'stop', 'interrupt-child'])(
     }
   },
 )
+
+// DeepSeek 8c32a9d tests/runtime-concurrency.spec.ts:128-190, adapted to
+// App Server session IDs and durable worker receipts.
+test.each(['thread not found', 'no rollout found for thread id gone'])(
+  'P: reconstruct a deleted idle worker once from its last report (%s)',
+  async (message) => {
+    const { h, db, server, id, job } = accepted()
+    const { continuation } = await import('../src/handoff.ts')
+    h.engine.report(id, { state: 'waiting', summary: 'checked tests' })
+    db.set('session', id, 'gone')
+    db.set('workerTools', id, 1)
+    server.open = vi
+      .fn()
+      .mockRejectedValueOnce(new ModelFailure({ message }))
+      .mockResolvedValueOnce('new')
+    expect(await h.session(id, 'demo', true)).toBe('new')
+    expect(await h.session(id, 'demo', true)).toBe('new')
+    expect(vi.mocked(server.open).mock.calls.map((call) => call[3])).toEqual(['gone', undefined])
+    expect(db.get('session', id)).toBe('new')
+    expect(db.get('workerTools', id)).toBeGreaterThan(1)
+    expect(db.get('retired', 'gone')).toMatchObject({ session: id, ref: job.ref })
+    expect(continuation(db, h.get(id), job, h.engine.authorization)?.previous).toBe('checked tests')
+    db.close()
+  },
+)
+
+test.each([
+  'timeout',
+  'wrong-thread',
+  'receipt',
+  'publishing',
+  'unsettled',
+  'unreported',
+  'stopped',
+  'late-receipt',
+])('P: refuse unsafe replacement on %s', async (mode) => {
+  const { h, db, server, id, job } = accepted()
+  if (mode !== 'unreported') h.engine.report(id, { state: 'waiting', summary: 'idle' })
+  db.set('session', id, 'gone')
+  if (mode === 'receipt') h.delivery.begin(id, job.ref, 'gone', ['pending'], 'start')
+  if (mode === 'publishing') db.set('publication', id, { id, ref: job.ref, phase: 'creating' })
+  if (mode === 'unsettled') db.set('unsettled', id, { id })
+  let message = 'thread not found'
+  if (mode === 'timeout') message = 'thread/resume timeout'
+  if (mode === 'wrong-thread') message = 'no rollout found for thread id other'
+  server.open = vi
+    .fn()
+    .mockImplementationOnce(async () => {
+      if (mode === 'stopped') h.engine.stopTicket(id, 'stopped')
+      throw Error(message)
+    })
+    .mockImplementationOnce(async () => {
+      h.delivery.begin(id, job.ref, 'gone', ['pending'], 'start')
+      return 'replacement'
+    })
+  await expect(h.session(id, 'demo', true)).rejects.toThrow()
+  expect(server.open).toHaveBeenCalledTimes(mode === 'late-receipt' ? 2 : 1)
+  expect(db.get('session', id)).toBe('gone')
+  expect(db.get('retired', 'gone')).toBeUndefined()
+  db.close()
+})
+test.each(['sending', 'assessing', 'none'])(
+  'P: router replacement respects %s receipts',
+  async (bucket) => {
+    const { h, db, server } = fixture()
+    server.open = vi.fn().mockResolvedValue('old')
+    await h.session('main', 'demo', false)
+    h.threads.delete('main')
+    db.set(bucket, 'x', { thread: 'old' })
+    server.open = vi.fn().mockRejectedValueOnce(Error('thread not found')).mockResolvedValue('new')
+    const opening = h.session('main', 'demo', false)
+    if (bucket === 'none') await expect(opening).resolves.toBe('new')
+    else await expect(opening).rejects.toThrow('thread not found')
+    expect(db.get('session', 'main')).toBe(bucket === 'none' ? 'new' : 'old')
+    db.close()
+  },
+)
+
+test('K: opening delivery keeps one input and its 15/30/60s budget across restart, then waits for a person', async () => {
+  const { h, db, id, job, server } = accepted()
+  h.engine.report(id, { state: 'waiting', summary: 'idle' })
+  h.engine.receive(local('more', 'more', 'original'))
+  const ids = h.get(id).undelivered
+  expect(ids).toHaveLength(1)
+  const prepare = vi
+    .spyOn(ws, 'prepare')
+    .mockResolvedValue({ path: 'demo', id, base: 'base', branch: 'work', target: 'main' })
+  db.set('session', id, 'old')
+  server.open = vi
+    .fn()
+    .mockRejectedValueOnce(Error('The Session store is offline'))
+    .mockRejectedValue(new ModelFailure({ message: 'offline' }))
+  const now = vi.spyOn(Date, 'now').mockReturnValue(1000000)
+  try {
+    for (const delay of [15000, 30000, 60000]) {
+      h.tick()
+      await vi.waitFor(() => expect(h.busy.has(id)).toBe(false))
+      const retry = db.get<Retry>('retry', job.ref)!
+      expect(retry.due).toBe(Date.now() + delay)
+      expect(h.get(id).delivery?.error).toContain('offline')
+      expect(db.list('inflight')).toEqual([])
+      const [delivery] = db.list<Job>('queue')
+      db.remove('queue', 'delivery:' + job.ref)
+      if (delay === 30000) db.set('inflight', delivery.key, { ...delivery, phase: 'opening' })
+      await h.init()
+      await h.init()
+      expect(db.get('retry', job.ref)).toEqual(retry)
+      expect(db.list<Job>('queue').map((j) => j.kind)).toEqual(['delivery'])
+      h.tick()
+      expect(h.busy.has(id)).toBe(false)
+      now.mockReturnValue(retry.due)
+    }
+    h.tick()
+    await vi.waitFor(() => expect(h.busy.has(id)).toBe(false))
+    await h.init()
+    expect(h.get(id).undelivered).toEqual(ids)
+    expect(h.get(id).assignments).toHaveLength(1)
+    expect(db.list('queue')).toEqual([])
+    expect(db.list('retry')).toEqual([])
+    expect(server.open).toHaveBeenCalledTimes(4)
+  } finally {
+    now.mockRestore()
+    prepare.mockRestore()
+    await db.effects.drain()
+    db.close()
+  }
+})
+test.each(['receipt', 'publishing', 'timeout', 'stopped', 'revoked'])(
+  'K: no automatic delivery retry on %s',
+  async (mode) => {
+    const { h, db, id, job } = accepted()
+    h.engine.report(id, { state: 'waiting', summary: 'idle' })
+    h.engine.receive(local('more', 'more', 'original'))
+    vi.spyOn(h, 'execute').mockImplementationOnce(async (j) => {
+      j.phase = 'opening'
+      if (mode === 'receipt') h.delivery.begin(id, job.ref, 'old', h.get(id).undelivered, 'start')
+      if (mode === 'publishing') db.set('publication', id, { id, ref: job.ref, phase: 'creating' })
+      if (mode === 'stopped') h.engine.stopTicket(id, 'stop')
+      if (mode === 'revoked') vi.spyOn(h.engine.authorization, 'permits').mockReturnValue(false)
+      throw Error(mode === 'timeout' ? 'thread/resume timeout' : 'offline')
+    })
+    h.tick()
+    await vi.waitFor(() => expect(h.busy.has(id)).toBe(false))
+    await h.init()
+    expect(db.list<Job>('queue').filter((j) => j.kind !== 'stop')).toEqual([])
+    expect(db.list('retry')).toEqual([])
+    await db.effects.drain()
+    db.close()
+  },
+)
+test.each(['safe', 'receipt', 'publishing', 'turn', 'blocked', 'unsettled'])(
+  'Q: restore a missing launch once when %s',
+  async (mode) => {
+    const { h, db } = fixture()
+    h.engine.receive(local('task', 'q'))
+    const id = h.engine.decide('q', {
+      kind: 'accept',
+      title: 'task',
+      scope: 'task',
+      reason: 'request',
+    }).ticketId!
+    const [j] = db.list<Job>('queue')
+    db.remove('queue', j.key)
+    if (mode === 'receipt') h.delivery.begin(id, j.ref, 'old', [], 'start')
+    if (mode === 'publishing') db.set('publication', id, { id, ref: j.ref, phase: 'creating' })
+    if (mode === 'turn') db.set('turn', id, { ref: j.ref })
+    if (mode === 'blocked') h.engine.report(id, { state: 'blocked', summary: 'inspect' })
+    if (mode === 'unsettled') db.set('unsettled', id, { id })
+    await h.init()
+    await h.init()
+    expect(db.list('queue')).toEqual(mode === 'safe' ? [j] : [])
+    db.close()
+  },
+)
+test('K: upstream assignmentInterrupted restores a missing idle delivery without replacing its assignment', async () => {
+  const { h, db, id, job } = accepted()
+  h.engine.report(id, { state: 'waiting', summary: 'idle' })
+  h.engine.receive(local('more', 'more', 'original'))
+  db.remove('queue', 'delivery:' + job.ref)
+  await h.init()
+  expect(db.list<Job>('queue').map((j) => j.kind)).toEqual(['delivery'])
+  expect(h.get(id).assignments).toHaveLength(1)
+  db.close()
+})

@@ -66,8 +66,9 @@ function compile(options: Configuration) {
     trackChecks: g.trackChecks,
   }
   const settings = SettingsSchema.parse({
+    executor: options.executor,
     eval: { mode: options.evaluation ?? 'observe', timeoutSeconds: 180 },
-    policy: { rules: [], sources: { local, ...(github ? { github } : {}) } },
+    policy: { rules: options.rules ?? [], sources: { local, ...(github ? { github } : {}) } },
   })
   const scope = scopeFor(settings)
   const original = settingsPolicy(settings, scope)
@@ -91,6 +92,8 @@ export class Authorization {
     this.active = compile(options)
   }
   get policy() {
+    // An operator pause freezes Evals, without changing the authorization version.
+    if (this.db.get('scheduler', 'paused')) return { ...this.active.policy, paused: true }
     return this.active.policy
   }
   get scope() {
@@ -198,6 +201,12 @@ export class Authorization {
         ? [t.text]
         : []
     })
+  }
+  get settings() {
+    return this.active.settings
+  }
+  sourceAllowed(source: string, id: string) {
+    return !!allowedSender(this.active.settings, { source, id })
   }
   accepts(t: Trigger) {
     return (

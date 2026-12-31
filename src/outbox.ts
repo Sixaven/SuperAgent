@@ -19,7 +19,11 @@ export class Outbox implements Port {
           db.set('out', id, { ...receipt, status: local ? 'sent' : 'dropped' })
         })
       },
-      { ordered: true, retry: [5000, 300000] },
+      {
+        ordered: true,
+        limit: () => (db.get('scheduler', 'paused') ? 0 : 1),
+        retry: [5000, 300000],
+      },
     )
   }
   send(message: OutboundMessage) {

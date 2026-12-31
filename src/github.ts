@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { ExecutorConfigSchema, RuleSchema } from './policy.ts'
 import { round } from './sources/round.ts'
 import { checkChanges } from './sources/ci.ts'
 import type { Pull } from './sources/github-pull.ts'
@@ -8,8 +9,13 @@ import { type Workspace } from './workspace.ts'
 import type { Host } from './host.ts'
 import { type Trigger } from './core/index.ts'
 
+const roles = z.enum(['main', 'worker', 'feedback', 'observe'])
 export const config = z
   .strictObject({
+    executor: ExecutorConfigSchema.pick({ maxWorkers: true }).optional(),
+    rules: z.array(RuleSchema).max(24).optional(),
+    models: z.partialRecord(roles, z.string().trim().min(1).max(120)).optional(),
+    promptAppend: z.partialRecord(roles, z.string().trim().min(1).max(2000)).optional(),
     evaluation: z.enum(['observe', 'off']).default('observe'),
     delivery: z.enum(['local', 'github']).default('local'),
     github: z
@@ -55,6 +61,7 @@ export class Github {
     const res = await fetch('https://api.github.com/repos/' + this.cfg.repository + path, {
       method: body ? 'POST' : 'GET',
       redirect: 'error',
+      cache: 'no-store',
       headers: {
         Authorization: 'Bearer ' + this.token,
         Accept: raw ? 'application/vnd.github.raw' : 'application/vnd.github+json',

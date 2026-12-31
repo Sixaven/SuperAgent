@@ -1,3 +1,5 @@
+import { shareReport, type Link } from './linked-report.ts'
+import { reportFeedback } from './feedback.ts'
 import { stopFollowup } from './followup-stop.ts'
 import { names } from './routing.ts'
 import {
@@ -21,14 +23,18 @@ export const relayId = (r: Relay) => messageId(key('relay', r.id, r.text))
 const fromPerson = (input?: TicketInput): boolean =>
   input?.kind === 'trigger' ? !!input.human && !input.context : input?.kind === 'text'
 export function priority(db: Store, job: Job) {
-  if (job.kind === 'stop') return 0
-  if (job.kind === 'assessment') return 2
-  if (job.kind === 'launch') return 4
+  if (job.kind === 'stop') return 'stop'
+  if (job.kind === 'assessment') return 'main'
+  if (job.kind === 'launch') return 'launch'
   const t = db.tickets.get(job.id)
-  return t?.undelivered.some((id) => fromPerson(t.inputs.find((i) => i.id === id))) ? 1 : 3
+  const person = t?.undelivered.some((id) => {
+    const input = t.inputs.find((i) => i.id === id)
+    if (input?.kind === 'trigger' && db.get('withdrawn', input.triggerId)) return false
+    return fromPerson(input)
+  })
+  return person ? 'person' : 'wake'
 }
 
-type Link = { source: string; target: string; last?: string }
 export function link(db: Store, target: string, source: string) {
   const links = db.list<Link>('links')
   const seen = new Set([target])
@@ -103,24 +109,14 @@ export class InboxEngine extends Engine {
   override report(id: string, r: WorkerReport) {
     return this.db.atomic(() => {
       const t = super.report(id, r)
+      reportFeedback(this.db, t, r)
       const relay = reportRelay(t, r)
       if (!relay) return t
       this.enqueue(relay)
       if (r.state === 'progress') return t
       for (const l of this.db.list<Link>('links')) {
         if (l.source !== id) continue
-        const target = this.db.tickets.get(l.target)
-        const snapshot = JSON.stringify([r.state, r.summary.slice(0, 600)])
-        if (!target || target.ended || l.last === snapshot) continue
-        // A review-ready ticket must not start writing again due to a notification.
-        if (latestAssignment(target)?.report?.state === 'ready') continue
-        this.note(
-          l.target,
-          '关联工单报告，仅作参考，不授予新权限 ' +
-            JSON.stringify({ source: id, state: r.state, summary: r.summary.slice(0, 600) }),
-        )
-        this.db.set('links', id + ':' + l.target, { ...l, last: snapshot })
-        this.db.log(l.target, '收到协作报告 ' + id)
+        shareReport(this.db, this, t, r, l)
       }
       return t
     })

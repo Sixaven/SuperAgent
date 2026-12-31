@@ -11,11 +11,11 @@ import { Store, type Job } from '../src/store.ts'
 import type { Server } from '../src/codex.ts'
 import { local } from '../src/engine.ts'
 import * as ws from '../src/workspace.ts'
-import { bind, reconcile, type Publication } from '../src/publication.ts'
+import { reconcile, type Publication } from '../src/publication.ts'
 import { Github, config } from '../src/github.ts'
 import { command } from '../src/console.ts'
 
-test('lost creation response, database reopen, one review, two actual pushes and one merged branch', async () => {
+test('lost creation response, database reopen, one Worker revision after review replay, two actual pushes and one merged branch', async () => {
   const home = mkdtempSync(join(tmpdir(), 'superagent-pr-'))
   const repo = join(home, 'repo'),
     remote = join(home, 'origin.git'),
@@ -32,6 +32,7 @@ test('lost creation response, database reopen, one review, two actual pushes and
     const h = new Host(db, repo, home, cfg, server)
     const hub = new Github(h, cfg.github!, 'fixture-token')
     h.github = hub
+    h.publish = hub.publish.bind(hub)
     h.reconcile = (p) => reconcile(hub, p)
     return { db, h, hub }
   }
@@ -93,6 +94,7 @@ test('lost creation response, database reopen, one review, two actual pushes and
       },
       base: { ref: 'main' },
     })
+    let beforeCreate: string | undefined
     vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
       const request = new URL(url)
       expect(request.origin).toBe('https://api.github.com')
@@ -110,14 +112,20 @@ test('lost creation response, database reopen, one review, two actual pushes and
       expect(options.method).toBe('GET')
       if (route === '/pulls') {
         expect(request.searchParams.get('head')).toBe('fixture:' + w.branch)
-        return Response.json(posts ? [await pull()] : [])
+        expect(options.cache).toBe('no-store')
+        expect(request.searchParams.get('state')).toBe('all')
+        if (!posts) beforeCreate = url
+        // Simulate the stale empty response seen after creating PR #1.
+        if (url === beforeCreate) return Response.json([])
+        expect(Number(request.searchParams.get('per_page'))).toBeGreaterThanOrEqual(2)
+        return Response.json([await pull()])
       }
       if (route === '/pulls/19') return Response.json(await pull())
       if (route === '/pulls/19/reviews')
         return Response.json([
           {
             id: 31,
-            body: 'revise',
+            body: 'replace the answer with two',
             user: { login: 'reviewer' },
             state: 'CHANGES_REQUESTED',
             submitted_at: submitted,
@@ -137,14 +145,47 @@ test('lost creation response, database reopen, one review, two actual pushes and
     await h.init()
     expect(receipt()).toMatchObject({ phase: 'bound', head: first, pr: '19' })
     await hub.round()
-    await hub.round()
     const ids = h.get(id).undelivered
     expect(ids).toHaveLength(1)
-    h.engine.inputsDelivered(id, job.ref, ids)
-    h.engine.inputsRead(id, ids)
-    const second = await revision('two')
-    expect(await hub.publish(w, 'revised')).toBe('19')
-    bind(h, receipt())
+    // Restart with the review persisted but not yet delivered to a Worker.
+    await db.effects.drain()
+    db.db.close()
+    ;({ db, h, hub } = boot())
+    await h.init()
+    await hub.round()
+    expect(h.get(id).undelivered).toEqual(ids)
+    // Exercise the queued Worker through the normal delivery, tool and publication paths.
+    // Only Codex's side of the turn is scripted.
+    const prompts: string[] = []
+    h.server.handlers = new Map()
+    h.server.open = async () => 'review-worker'
+    h.server.call = async (method) => {
+      if (method !== 'thread/backgroundTerminals/list') throw Error('unexpected ' + method)
+      return { data: [] }
+    }
+    h.server.run = async (thread, prompt, start) => {
+      prompts.push(prompt)
+      start!('revision')
+      writeFileSync(join(w.path, 'answer.txt'), 'two')
+      await h.server.handlers.get(thread)!(
+        'orchestrator_report',
+        { state: 'ready', summary: 'revised' },
+        'revision',
+      )
+      return 'completed'
+    }
+    h.tick()
+    await vi.waitFor(() => expect(h.busy.has(id)).toBe(false), { timeout: 10000 })
+    expect(prompts).toHaveLength(1)
+    expect(prompts[0]).toContain('replace the answer with two')
+    expect(await command(h, '/trace ' + id)).toContain('待投 0  已读 1')
+    expect(db.list('sendingWorker')).toEqual([])
+    const second = await git(w.path, 'rev-parse', 'HEAD')
+    expect(second).not.toBe(first)
+    expect(receipt()).toMatchObject({ phase: 'bound', head: second, pr: '19' })
+    await hub.round()
+    expect(h.get(id).undelivered).toEqual([])
+    expect(db.list<Job>('queue').filter((j) => j.id === id)).toEqual([])
     expect(await git(remote, 'show', w.branch + ':answer.txt')).toBe('two')
     // A separate reviewer fast-forwards the disposable remote, never the user's repository.
     await git(repo, 'fetch', 'origin', w.branch)

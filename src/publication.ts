@@ -60,7 +60,13 @@ async function lookup(hub: Github, p: Publication) {
   if (p.repository !== hub.cfg.repository) throw Error('发布仓库不一致')
   current(hub.host, p)
   const owner = p.repository.split('/')[0]
-  const rows = await hub.api('/pulls?state=all&head=' + encodeURIComponent(owner + ':' + p.branch))
+  // A cached pre-create miss can outlive the POST. Use a distinct recovery
+  // query, keeping two results so ambiguous ownership still fails closed.
+  const query = new URLSearchParams({ state: 'all', head: owner + ':' + p.branch })
+  if (p.phase !== 'pushing' || p.pr) query.set('per_page', '2')
+  // A revision can also leave a pre-push SHA cached under the list URL.
+  if (p.pr && p.phase !== 'pushing') query.set('page', '1')
+  const rows = await hub.api('/pulls?' + query)
   if (!Array.isArray(rows) || rows.length > 1) throw Error('PR 归属不唯一')
   current(hub.host, p)
   if (rows.length) verify(hub, p, rows[0], false)

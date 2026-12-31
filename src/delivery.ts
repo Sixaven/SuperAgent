@@ -122,10 +122,86 @@ export class AgentDelivery {
     for (const r of db.list<Relay>('inbox'))
       if (!db.effects.pending('relay', r.id)) db.effects.enqueue('relay', r.id, { text: r.text })
   }
+  // Like upstream Assessment.request, the Eval owns a stable key even without notices.
+  // A confirmed model failure starting a later attempt gets a separate client ID.
+  async recoverAssessment(job: import('./store.ts').Job) {
+    const { db, engine, server } = this.h
+    const prior = db.get<{ thread: string; clientId: string; turn?: string }>('assessing', job.ref)
+    if (!prior) return false
+    const live = () => engine.candidate(job.id)?.evalId === job.ref
+    let absent = false
+    let received = false
+    let activeTurn: string | undefined
+    try {
+      const { thread } = await server.call('thread/read', {
+        threadId: prior.thread,
+        includeTurns: true,
+      })
+      if (thread?.id !== prior.thread || !Array.isArray(thread.turns)) throw Error('历史不完整')
+      for (const t of thread.turns) {
+        const found =
+          Array.isArray(t.items) &&
+          t.items.some((i: any) => i.type === 'userMessage' && i.clientId === prior.clientId)
+        if (found) received = true
+        if ((found || t.id === prior.turn) && t.status === 'inProgress') activeTurn = t.id
+      }
+      absent =
+        !prior.turn &&
+        !received &&
+        thread.turns.every(
+          (t: any) =>
+            t.id &&
+            ['completed', 'failed', 'interrupted'].includes(t.status) &&
+            (!t.itemsView || t.itemsView === 'full') &&
+            Array.isArray(t.items),
+        )
+    } catch (error) {
+      db.log(job.id, '研判投递待核对 ' + String(error))
+    }
+    if (absent && live()) {
+      db.atomic(() => {
+        for (const r of db.list<Relay>('inbox')) {
+          const id = relayId(r)
+          if (db.get<{ batch: string }>('sending', id)?.batch === prior.clientId)
+            db.remove('sending', id)
+        }
+        db.remove('assessing', job.ref)
+      })
+      return false
+    }
+    db.atomic(() => {
+      if (received) {
+        // The batch may have reached history before turn/start returned.
+        for (const r of db.list<Relay>('inbox')) {
+          const id = relayId(r)
+          if (db.get<{ batch: string }>('sending', id)?.batch !== prior.clientId) continue
+          acknowledge(db, [r])
+          db.set('sent', id, prior.thread)
+          db.remove('sending', id)
+          db.effects.cancel('relay', r.id)
+        }
+      }
+      if (db.get('session', 'main') === prior.thread) db.remove('session', 'main')
+      if (live())
+        engine.decide(job.id, {
+          kind: 'unavailable',
+          evalId: job.ref,
+          reason: '研判已投递或历史不完整，请核对后使用 /reassess',
+        })
+      db.remove('inflight', job.key)
+      db.remove('assessing', job.ref)
+    })
+    if (activeTurn)
+      void server
+        .call('turn/interrupt', { threadId: prior.thread, turnId: activeTurn })
+        .catch(() => {})
+    return true
+  }
   prepareBatch(thread: string, ref: string, items: Relay[]) {
-    if (!items.length) return
-    const batch = messageId(key('assessment', thread, ref, ...items.map(relayId)))
+    const attempt = this.h.db.get<{ attempt: number }>('retry', ref)?.attempt ?? 0
+    const batch = messageId(key('assessment', thread, ref, String(attempt), ...items.map(relayId)))
     this.h.db.atomic(() => {
+      this.h.db.set('assessing', ref, { thread, clientId: batch })
       for (const item of items) this.h.db.set('sending', relayId(item), { thread, batch })
     })
     return batch

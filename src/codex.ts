@@ -167,7 +167,13 @@ export class Server extends EventEmitter {
       signal,
       statusOnly,
       clientUserMessageId,
-    }: { signal?: AbortSignal; statusOnly?: boolean; clientUserMessageId?: string } = {},
+      model,
+    }: {
+      model?: string
+      signal?: AbortSignal
+      statusOnly?: boolean
+      clientUserMessageId?: string
+    } = {},
   ) {
     let turnId: string | undefined
     signal?.throwIfAborted()
@@ -198,6 +204,7 @@ export class Server extends EventEmitter {
       const { turn } = await this.call('turn/start', {
         threadId,
         input: this.input(text),
+        ...(model ? { model } : {}),
         clientUserMessageId,
         ...(statusOnly
           ? { approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false } }
@@ -227,5 +234,25 @@ export class Server extends EventEmitter {
   }
   close() {
     this.proc.stdin.end()
+  }
+}
+
+// Dedicated coordinator turns own no resumable worker state. Release them
+// even if pause or revocation wins the race with thread/start.
+export async function oneShotThread(
+  server: Server,
+  cwd: string,
+  tools: unknown[],
+  work: (thread: string) => Promise<void>,
+) {
+  const thread = await server.open(cwd, tools, false)
+  try {
+    await work(thread)
+  } finally {
+    try {
+      await server.call('thread/unsubscribe', { threadId: thread })
+    } catch {
+      /* Older servers may not expose unsubscribe. Do not replay a completed turn. */
+    }
   }
 }
