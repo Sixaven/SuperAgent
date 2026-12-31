@@ -1,3 +1,4 @@
+import { verifyFragments } from './fragments.ts'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import assert from 'node:assert/strict'
@@ -8,3 +9,5 @@ for (const record of records) {
   assert.equal(actual, expected, path)
 }
 console.log('Upstream source verified:', records.length)
+
+verifyFragments()

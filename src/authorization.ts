@@ -1,3 +1,4 @@
+import { policies } from './history.ts'
 import type { Store } from './store.ts'
 import type { Candidate, Engine, PolicyEffect, SourceScope, Ticket, Trigger } from './core/index.ts'
 import {
@@ -109,6 +110,17 @@ export class Authorization {
       this.db.atomic(() => {
         const old = this.db.get<Settings>('authorization', 'current')
         const before = old ? settingsPolicy(old, scopeFor(old)).version : 'local-1'
+        const archive = policies(this.db)
+        if (old && !archive.revision())
+          archive.save((revision) => ({
+            revision,
+            source: 'internal',
+            savedAt: new Date().toISOString(),
+            settings: old,
+            policyVersion: before,
+            policyChanged: false,
+            notified: [],
+          }))
         if (before !== next.policy.version) {
           const tickets = this.db.tickets.open()
           const effects = old
@@ -120,6 +132,15 @@ export class Authorization {
               effects.set(t.id, { requesterAllowed: false, requester: t.mandate.actor })
           }
           this.engine.policyChanged(before, next.policy.version, effects)
+          archive.save((revision) => ({
+            revision,
+            source: 'sync',
+            savedAt: new Date().toISOString(),
+            settings: next.settings,
+            policyVersion: next.policy.version,
+            policyChanged: true,
+            notified: [...effects.keys()],
+          }))
           this.db.set('authorization', 'current', next.settings)
         }
         for (const t of this.db.tickets.open()) {

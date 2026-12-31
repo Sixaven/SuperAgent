@@ -8,7 +8,7 @@ import type { Store } from './store.ts'
 const str = { type: 'string' }
 export const workerRead = tool(
   'orchestrator_read',
-  'Read own tickets/<id> or reached triggers/<id> text. Pages start at 1.',
+  'Read own ticket/<id> or reached trigger/<id> text. Pages start at 1.',
   { path: str, page: { type: 'integer', minimum: 1 } },
 )
 export const ack = tool(
@@ -57,8 +57,9 @@ export function workerResource(
     Number.isSafeInteger(d.page) &&
     d.page >= 1
   ) {
-    if (d.path === 'tickets/' + id && d.page === 1) return JSON.stringify(ticketCard(t))
-    const match = /^triggers\/([^/]+)$/.exec(d.path)
+    if ((d.path === 'ticket/' + id || d.path === 'tickets/' + id) && d.page === 1)
+      return JSON.stringify(ticketCard(t))
+    const match = /^triggers?\/([^/]+)$/.exec(d.path)
     const trigger = match && db.triggers.get(match[1])
     if (
       trigger &&

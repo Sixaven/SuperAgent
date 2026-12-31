@@ -1,3 +1,4 @@
+import { history, trace } from './history.ts'
 import { link, mail } from './inbox.ts'
 import { showCheckpoint } from './handoff.ts'
 import type { Finding } from './delegate.ts'
@@ -9,6 +10,7 @@ import { local } from './engine.ts'
 import { git, merge, type Workspace } from './workspace.ts'
 import { randomUUID } from 'node:crypto'
 export const help = [
+  '  /policies [版本号] 策略历史    /prompts [版本号] 提示历史    /trace 编号 投递与交接',
   '  /unsubscribe 来源:线程编号 取消该线程的订阅',
   '  /github 资源路径 只读查询                 /claim 工单编号 PR编号 认领 PR',
   '  /resume-publish 编号 完整提交哈希  核对已有推送后继续创建 PR',
@@ -50,6 +52,7 @@ export async function command(h: Host, line: string) {
     return claim(h.github, h.get(id).id, Number(parts[0]))
   }
   if (cmd === '/help') return help
+  if (cmd === '/policies' || cmd === '/prompts') return history(db, cmd, id)
   if (cmd === '/health') return h.recovery.health() + '\n投递 ' + JSON.stringify(db.board.all)
   if (cmd === '/inbox')
     return (
@@ -176,6 +179,8 @@ export async function command(h: Host, line: string) {
       link(db, t.id, source.id)
       return '已订阅后续报告，仅传递上下文'
     }
+    case '/trace':
+      return trace(db, t)
     case '/handoff':
       return showCheckpoint(db, t)
     case '/tasks':

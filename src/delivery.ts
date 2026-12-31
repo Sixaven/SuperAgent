@@ -8,7 +8,7 @@ import type { Server } from './codex.ts'
 import type { Relay } from './relay.ts'
 import { acknowledge, envelope, relayId, messageId } from './inbox.ts'
 
-type Receipt = {
+export type Receipt = {
   id: string
   thread: string
   ref: string
