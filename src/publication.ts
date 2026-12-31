@@ -79,15 +79,8 @@ function confirm(hub: Github, p: Publication, pr: any) {
   save(h, p, 'confirmed')
   return p.pr
 }
-export async function publish(hub: Github, w: Workspace, summary: string) {
-  const h = hub.host
-  const repository = hub.cfg.repository
-  const id = w.id
-  const t = h.db.tickets.get(id)
-  const ref = t && latestAssignment(t)?.id
-  if (!t || !ref || !h.engine.authorization.canPublish(t, repository))
-    throw Error('GitHub 发布授权失效')
-  const origin = await git(w.path, 'remote', 'get-url', '--push', '--all', 'origin')
+export async function checkOrigin(path: string, repository: string) {
+  const origin = await git(path, 'remote', 'get-url', '--push', '--all', 'origin')
   const repo = repository.toLowerCase()
   if (
     ![
@@ -97,6 +90,16 @@ export async function publish(hub: Github, w: Workspace, summary: string) {
     ].includes(origin.toLowerCase().replace(/\.git$/, ''))
   )
     throw Error('origin 与配置不符')
+}
+export async function publish(hub: Github, w: Workspace, summary: string) {
+  const h = hub.host
+  const repository = hub.cfg.repository
+  const id = w.id
+  const t = h.db.tickets.get(id)
+  const ref = t && latestAssignment(t)?.id
+  if (!t || !ref || !h.engine.authorization.canPublish(t, repository))
+    throw Error('GitHub 发布授权失效')
+  await checkOrigin(w.path, repository)
   const head = await git(w.path, 'rev-parse', 'HEAD')
   if (
     !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(head) ||
