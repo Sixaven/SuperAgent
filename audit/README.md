@@ -1,8 +1,23 @@
 # SuperAgent 源码对齐审计
 
-> **P0.2 后续进展**　[Effects](../src/app/effects.ts)、HealthBoard、队列测试和异步夹具原样迁入，清单共 28 项。主会话通知、Worker 输入、本地回复和 GitHub 发布均已加入持久回执或恢复检查。见 [投递实现](../src/delivery.ts) 与 [发布恢复说明](../README.md#发布中断与对账)。下文统计保留审计时的版本。
+## 当前实施记录
 
-> **P0.1 后续进展**　下文与文件索引保留历史基线。当前已原样引入 admission、limits、policy，清单共 24 项。[授权适配](../src/authorization.ts) 和 [集成测试](../tests/authorization.spec.ts) 已接入。探针 A 现为 inferred，B 现为 false。B 改用独立的点名请求建单，因为 A 已不能直接接单。C 至 F 留待后续。详见 [运行说明](../README.md#准入撤权与配置重载)。
+下表记录基线之后的实际进展。后文的文件分类、缺陷观察和优先级表保留审计当时的结论。启动和复查命令见 [使用说明](../README.md)，本次验证范围见 [交接](../HANDOFF.md)。
+
+| 项目 | 已实施和验证 | 仍需区分的边界 |
+| --- | --- | --- |
+| P0.1 准入 | `c224eba` 接入原版策略、授权复核和撤权停止。探针 A 为 inferred，B 为 false | 未启用推断请求自动接单 |
+| P0.2 投递 | `f205206` 持久化投递与发布意图，断线后核对历史及外部回执。真实 App Server 注入后重启未重复发送 | 接收不代表模型已读。远端状态不明时保留待核对记录 |
+| P1.1 GitHub | `c8cb186`、`c2f7fcb`、`81dc220` 引入上游轮询、读取与 PR 归属规则。C 保留 Issue 类型，D 合并后为 merged。分页、通知开关、重开同轮唤醒、CI 去重、作者和独占归属已回归 | [发布和监听集成测试](../tests/publication.spec.ts) 使用模拟 GitHub。仍缺授权测试仓库的真实建 PR、审查及合并回传 |
+| P1.2 协作 | `4c09b57`、`d3aa8fb` 复用逐项校验、回执、退回和订阅规则。E 只定向追加且拒绝 220 词摘录，F 可见显式指定的目标。陈旧停止、后台唤醒和只读委派有正反测试 | 只有本机操作员的独立请求跨线程合批。主会话提供事实，Worker 决定技术拆解 |
+| P1.3 恢复 | `d073ba5` 迁入 29 项 retry-health 测试，替换 DSH 消息夹具。验证延迟回执、额度许可缺失、SQLite 重新打开与交接保留。真实 Codex 在模拟 503 后继续同一工单 | 未人为耗尽真实账户额度 |
+| P2 维护 | `dc2810a`、`e180b23` 迁入版本快照和设置差异投影，终端可查投递、提示、策略、重试和交接。新增两张工单在真实 Git worktree 的离线回归 | [片段指纹](fragments.json) 对照固定上游声明的 TypeScript 语法树，忽略排版与括号。验证 26 个片段和 32 个原样文件，不能证明整个宿主与 DSH 行为完全一致 |
+
+### 真实 GitHub 验收条件
+
+在获准发布的测试仓库中，核对唯一的 origin 推送地址、目标分支和机器人身份。先用只读配置检查 `/policy` 与 `/health`，再显式启用 GitHub 交付并提交一个新的小任务。验证 `/publication` 记录的分支、完整 SHA 和 PR 与远端一致，白名单审查者追加一次要求后通过 `/trace` 确认只投递一次。返工应复用同一 PR。由有权限的人合并后，核对 `/show` 结束状态和远端时间，再等一轮确认不会重复开单。验收过程中不自动合并或发表外部评论。
+
+## 历史基线
 
 本地基线 `cbd54f1c980647cd3c00f4c2aa8e5e20893f87ce`，对照 [DeepSeek 固定提交 8c32a9d](https://github.com/deepseek-ai/dsh-superagent-prototype/tree/8c32a9dc5d72c033816c6a8110b37f40cf94fba4)。本次只审计与复现，未改调度行为。结论只适用于这两个版本。
 
@@ -77,7 +92,7 @@
 |P1.3 故障恢复|依赖 P0.2。迁入 [retry-health 测试](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/tests/retry-health.spec.ts) 和 [并发测试](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/tests/runtime-concurrency.spec.ts) 的独立部分|虚拟时钟覆盖 3 次重试、额度字段缺失和恢复。断线重启后保留交接与待投消息，旧轮次不能覆盖新结果|
 |P2 可维护性|复用设置、提示版本和健康状态数据结构|终端可查策略变化、投递位置、重试时间与交接依据。为摘取函数增加上游固定样例对照|
 
-建议下一次提交聚焦 P0.1，先落失败用例，再替换准入实现。依赖 DSH 或 Cordis 的模块只提取纯规则与契约测试，执行端口继续由 Codex 实现。原样引入文件更新哈希清单，摘取片段保留来源和差异说明。
+基线时建议下一次提交聚焦 P0.1，先落失败用例，再替换准入实现。依赖 DSH 或 Cordis 的模块只提取纯规则与契约测试，执行端口继续由 Codex 实现。原样引入文件更新哈希清单，摘取片段保留来源和差异说明。
 
 ## 验证范围
 

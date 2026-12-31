@@ -41,7 +41,23 @@ npm start
 
 也可以执行 `npm start -- --once /list`。命令行模式也会启动后台。启动不会安装系统服务，不承诺重启电脑后自动运行。后台异常退出后，下次启动按执行阶段核对未完成工单。标为待核对的工单应先检查 worktree、执行记录、Git 历史和 PR，再决定是否重试。不会自行删除工单分支或工作区。
 
+## 版本和投递排查
+
+| 终端命令 | 可以核对的事实 |
+| --- | --- |
+| `/policies`、`/policies 2` | 最近 50 个策略版本或指定快照。查看相对上一版的准入、白名单和观察设置变化，以及收到策略输入的工单。升级已有库时只保留能读到的旧快照。 |
+| `/prompts`、`/prompts 1` | 查看内置主会话与 Worker 指令版本。变化后在启动时留存新版本，不保存每次拼接的用户输入。 |
+| `/trace 工单编号` | 查看准入依据、当前执行、最近启动的线程和轮次、当时的提示与策略版本、未决回执、最近 20 条输入、重试时间和交接证据。接口受理后仍可处于未读状态。 |
+| `/health` | 查看模型退避、本地发件箱、主会话投递，以及启用 GitHub 后各监听流的游标和最早复查计划。 |
+| `/unsubscribe github:9` | 按原版规则取消该线程的订阅，可能影响多个工单。只想停止一条报告转发时使用 `/unfollow 接收工单 来源工单`。 |
+
+`/list` 的短编号用于终端命令。用自然语言要求跨线程追加或停止时，通过 `/show 短编号` 查看并写明完整的 32 位目标编号。也可以直接用 `/tell 短编号 内容` 或 `/stop 短编号`。
+
 ## 主会话、Worker 和委派
+
+[批量路由](src/routing.ts) 每轮最多向主会话提供 20 张本机操作员候选卡。不同外部来源的请求不跨线程合批。每项独立校验和提交，有问题的项返回原因，未处理的工单留在队列。操作目标重试或重开后，旧卡不能再停止新执行。接单范围来自准入检查通过的原文，`worktree_name` 只用作显示别名，Git 分支仍按唯一工单编号隔离。
+
+[Worker 资源](src/resources.ts) 限于自己的工单和已到达的授权消息。新 Worker 可使用 `orchestrator_ack` 确认接手，`orchestrator_thread_unrelated` 退订无关的辅助讨论。来源线程和正式绑定的 PR 受引擎保护。接单确认与追加确认使用稳定消息编号，默认只在本地留回执，不向 GitHub 发布评论。路由附注最多 30 词，确认最多 100 词，中文按分词计算。
 
 主会话判断是否接单、附加到已有工单或停止。技术方案与分工由工单 Worker 决定。简单工作可以直接执行。复杂工作先汇报拆解和验收条件，可调用 `orchestrator_delegate` 并行核对接口、实现和测试等独立问题。Worker 收到各项结论后按依赖顺序实现和验证，最终交付一份提交。用 `/watch` 查看进度，`/tasks` 核对每项结论，`/review` 核对实际改动。
 
@@ -69,7 +85,7 @@ npm start
 ## 追加、退回与恢复
 
 - `/tell` 只将人工要求交给指定工单。执行者已经提交最终报告时，追加内容留到下一轮。新线程可用 `orchestrator_handback` 退回超出授权范围的独立要求。原版 [followupOwners](src/core/model.ts) 判断还有哪些执行者负责，最后一个执行者退回后由 [Evals](src/core/evals.ts) 重新排队。主会话重新研判是否立项。退回不会复制原工单的工作区或未合并代码。
-- 同一批消息里只有一条明确指向某个工单时，主会话可以单独附加该消息。其余消息交回原版引擎重评。批量研判不允许直接停止工单，可用 `/stop` 单独指定。
+- 同一批消息里只有一条明确指向某个工单时，主会话可以单独附加该消息。其余消息交回原版引擎重评。一张候选卡包含多条消息时不能直接停止工单，可用 `/stop` 单独指定。
 - 研判从 Codex 开始轮次时计时。超过 180 秒未决策，原版引擎最多重新排队两次。宿主中断旧轮次并换用新的只读线程。连续超时或研判出错后使用 `/problems` 检查。对同一批消息只要一条已经进入其他研判，就拒绝整批重放。
 - 追加消息在启动轮次前投递失败时，查看 `/show` 后使用 `/retry`。原版 [Assignments](src/core/assignments.ts) 记录失败，[Tickets](src/core/tickets.ts) 保留待投递输入并创建下一次执行记录。
 - 升级前先在空闲时执行 `/shutdown`，然后重新启动。已创建的 Codex 线程沿用原工具集合，退回和等待事件能力适用于升级后首次创建执行线程的工单。
@@ -88,12 +104,12 @@ npm start
 
 - delivery 选择 local 或 github。选择 github 后，Worker 报告就绪且产生提交时，后台会推送 origin 的开发分支并创建或复用 PR。不会执行远程合并。配置 github 同时开启轮询，首轮从启动时间附近开始。
 - 默认每 60 秒跟进已有 PR 的评论、审查、检查和合并状态。trackComments、trackReviews、trackChecks 可以分别关闭。observeIssues、observePulls、observeComments、observeCi 按需扩大到整个仓库。CI 失败会作为已有工单的上下文；默认分支 CI 记录事件，不独立授予开发权限。
-- 仅支持 github.com。Checks 每页读取 100 项，分页失败时保留上一份快照。PR 首次观测只记录基线，之后检查或提交状态快照变化时发送一次更新。默认分支只在失败集合变化或完全恢复时通知。推送前要求 origin 仅有一个推送地址且与配置匹配。API 限流或网络中断时延迟重试。使用相同工单分支核对已存在的 PR，外部操作与 SQLite 不能跨系统原子提交。断网后应通过 /log 和远程仓库核对。
+- 仅支持 github.com。Checks 每页读取 100 项，分页失败时保留上一份快照。PR 首次观测只记录基线，之后检查或提交状态快照变化时发送一次更新。默认分支只在失败集合变化或完全恢复时通知。推送前要求 origin 仅有一个推送地址且与配置匹配。API 限流或网络中断时延迟重试。按照机器人账号、仓库、工单分支、目标分支和唯一归属核对已存在的 PR。返工推送前固定仍在跟踪的 PR 编号，查询不到时暂停发布，外部操作与 SQLite 不能跨系统原子提交。断网后应通过 /log 和远程仓库核对。
 - 这是本机个人开发工具。Agent 可以在工作区执行目标仓库命令。仅对可信代码使用。通过委派工具创建的子线程使用只读沙箱，模型原生派生的其他线程仍依赖其自身权限配置，工作树隔离以工单为单位。默认策略只接收明确授权的开发请求，不自动认领陌生人消息。
 
 ### GitHub 来源与认领
 
-可选 `github.notifications` 读取当前仓库的用户通知，不改变已读状态。默认关闭。全仓观察与各订阅线程独立保存游标，回看 5 秒，按确定性事件 ID 去重。无活跃工单的订阅保留最近 14 天。单页失败只阻塞对应流，限流时整体遵守服务端时间。
+可选 `github.notifications` 读取当前仓库的用户通知，不改变已读状态。默认关闭。通知回放的评论和审查也受 trackComments 和 trackReviews 控制。全仓观察与各订阅线程独立保存游标，回看 5 秒，按确定性事件 ID 去重。无活跃工单的订阅保留最近 14 天。单页失败只阻塞对应流，限流时整体遵守服务端时间。
 
 - `/claim 工单编号 PR编号` 显式认领来源 PR 或机器人在该工单分支创建的 PR。只允许一个活跃所有者，使用远端合并或关闭时间。新 Worker 可调用 `orchestrator_claim_pr`。仅关注上下文不会获得 PR 归属。
 - `/github github/issues/7/comments/1`、`/github github/pulls/9/checks`、`/github github/pulls/9/thread/123` 可读讨论、CI 和行内审查。终端另支持 `github/file/README.md` 和 `github/directory/src`。Worker 只能读取其已订阅讨论。外部信息只作参考。
@@ -142,7 +158,7 @@ npm start
 
 ## 验证与上游
 
-`npm run verify` 校验上游文件，`npm run check` 检查类型，`npm run format:check` 检查自有代码，`npm test` 运行离线测试。只在需要真实模型验证时使用 `npm run probe`，它会创建真实会话并消耗额度。协议变化时可运行 `codex app-server generate-ts --experimental --out .local/protocol` 对照本机类型。
+`npm run verify` 校验 32 个原样文件及 [26 个上游声明的语法树指纹](audit/fragments.json)，`npm run check` 检查类型，`npm run format:check` 检查自有代码，`npm test` 运行离线测试。只在需要真实模型验证时使用 `npm run probe`，它会创建真实会话并消耗额度。协议变化时可运行 `codex app-server generate-ts --experimental --out .local/protocol` 对照本机类型。
 
 `npm run probe:delivery` 在 .local 的临时 CODEX_HOME 中启动本机 App Server，注入一条测试通知，模拟丢失响应后重启并验证没有二次注入。探针不会启动模型轮次。
 
@@ -154,4 +170,4 @@ npm start
 - `npm run probe:parallel` 在临时 Git 仓库发起两张工单，验证真实轮次重叠、相同文件名内容互不干扰、提交与工单匹配。
 - `npm run probe:stop` 委派子 Agent 执行一个写入自身 PID 的定时进程，中断父会话，核对线程、终端列表和进程是否提前退出。
 
-上游 [DeepSeek SuperAgent 原型](https://github.com/deepseek-ai/dsh-superagent-prototype/tree/8c32a9dc5d72c033816c6a8110b37f40cf94fba4) 采用 [MIT 许可](LICENSE.deepseek)。[校验清单](UPSTREAM.sha256) 包括未修改的 src/core、src/admission.ts、src/policy.ts、src/limits.ts、src/app/retry-health.ts、src/app/effects.ts、src/infra/health.ts、GitHub 事件与文本工具、三套上游测试、异步夹具及许可证。保留原版源码风格。SQLite 适配、宿主、终端和 Codex 协议为本项目实现。
+上游 [DeepSeek SuperAgent 原型](https://github.com/deepseek-ai/dsh-superagent-prototype/tree/8c32a9dc5d72c033816c6a8110b37f40cf94fba4) 采用 [MIT 许可](LICENSE.deepseek)。[校验清单](UPSTREAM.sha256) 包括未修改的 src/core、src/admission.ts、src/policy.ts、src/limits.ts、src/app/retry-health.ts、src/app/effects.ts、src/infra/health.ts、GitHub 事件与文本工具、四套上游测试、异步夹具及许可证。保留原版源码风格。SQLite 适配、宿主、终端和 Codex 协议为本项目实现。
